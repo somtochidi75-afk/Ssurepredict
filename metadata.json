@@ -1,0 +1,8 @@
+{
+  "name": "Remix Global Football Intelligence",
+  "description": "AI-powered live football data, analytics, odds comparison, and tactical match analysis platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,156 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User account profile storing roles, local password status, OTP verification, and account status",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 256 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "phoneNumber": { "type": "string", "maxLength": 64 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "status": { "type": "string", "enum": ["pending_setup", "pending_otp", "active", "deactivated", "blocked"] },
+        "hasLocalPassword": { "type": "boolean" },
+        "otpVerified": { "type": "boolean" },
+        "authProvider": { "type": "string", "enum": ["password", "google"] },
+        "termsAccepted": { "type": "boolean" },
+        "termsAcceptedAt": { "type": "string", "maxLength": 64 },
+        "lastOtpVerifiedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "email", "role"]
+    },
+    "PublicUsername": {
+      "title": "PublicUsername",
+      "description": "Normalized display name index preventing duplicate user names without exposing PII",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "displayName", "createdAt"]
+    },
+    "RegisteredEmailRecord": {
+      "title": "RegisteredEmailRecord",
+      "description": "Hashed email existence lookup for duplicate account prevention without exposing raw emails",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "hasLocalPassword": { "type": "boolean" },
+        "provider": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["uid", "hasLocalPassword", "provider", "createdAt"]
+    },
+    "BlockedEmailRecord": {
+      "title": "BlockedEmailRecord",
+      "description": "Admin-managed blocked Gmail/email record keyed by email SHA-256 hash",
+      "type": "object",
+      "properties": {
+        "emailHint": { "type": "string", "maxLength": 256 },
+        "reason": { "type": "string", "maxLength": 256 },
+        "blockedAt": { "type": "string", "maxLength": 64 },
+        "blockedBy": { "type": "string", "maxLength": 256 }
+      },
+      "required": ["reason", "blockedAt", "blockedBy"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Record designating an administrator uid",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 256 },
+        "addedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["email"]
+    },
+    "AdminConfig": {
+      "title": "AdminConfig",
+      "description": "Admin profile, phone number, and recovery contacts",
+      "type": "object",
+      "properties": {
+        "primaryEmail": { "type": "string", "maxLength": 256 },
+        "primaryPhone": { "type": "string", "maxLength": 64 },
+        "recoveryEmail": { "type": "string", "maxLength": 256 },
+        "recoveryPhone": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["primaryEmail", "primaryPhone"]
+    },
+    "SiteSettings": {
+      "title": "SiteSettings",
+      "description": "Global visual customizer and branding configuration",
+      "type": "object",
+      "properties": {
+        "theme": { "type": "object" },
+        "header": { "type": "object" },
+        "hero": { "type": "object" },
+        "landingSections": { "type": "object" },
+        "footer": { "type": "object" },
+        "updatedAt": { "type": "string", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["theme", "header", "hero", "landingSections", "footer"]
+    },
+    "SavedTicket": {
+      "title": "SavedTicket",
+      "description": "User saved game ticket or bet slip",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "ticketMode": { "type": "string", "maxLength": 32 },
+        "modeLabel": { "type": "string", "maxLength": 64 },
+        "targetOdds": { "type": "number" },
+        "actualCombinedOdds": { "type": "number" },
+        "targetSuccessRate": { "type": "number" },
+        "estimatedTicketSuccessPct": { "type": "number" },
+        "averageLegSuccessPct": { "type": "number" },
+        "minLegSuccessPct": { "type": "number" },
+        "scheduleScope": { "type": "string", "maxLength": 16 },
+        "legCount": { "type": "number" },
+        "legs": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["ticketId", "userId", "actualCombinedOdds", "legs"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User account documents"
+    },
+    "/public_usernames/{nameKey}": {
+      "schema": { "$ref": "#/entities/PublicUsername" },
+      "description": "Unique display name registry"
+    },
+    "/registered_emails/{emailHash}": {
+      "schema": { "$ref": "#/entities/RegisteredEmailRecord" },
+      "description": "Hashed email registration check"
+    },
+    "/blocked_emails/{emailHash}": {
+      "schema": { "$ref": "#/entities/BlockedEmailRecord" },
+      "description": "Admin-blocked email records"
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Administrator markers"
+    },
+    "/admin_config/{configId}": {
+      "schema": { "$ref": "#/entities/AdminConfig" },
+      "description": "Admin security profile, phone, and recovery contacts"
+    },
+    "/site_settings/{settingsId}": {
+      "schema": { "$ref": "#/entities/SiteSettings" },
+      "description": "Live customizer site configuration"
+    },
+    "/saved_tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SavedTicket" },
+      "description": "Saved user game tickets and slips"
+    }
+  }
+}
