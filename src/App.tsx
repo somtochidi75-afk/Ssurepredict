@@ -66,6 +66,7 @@ import AdminDashboard from './components/AdminDashboard';
 import TermsModal from './components/TermsModal';
 import TicketGeneratorSection from './components/TicketGeneratorSection';
 import MatchDetailsModal from './components/MatchDetailsModal';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
 interface LeagueInfo {
   id: string;
@@ -1151,6 +1152,8 @@ export default function App() {
               <span>{matchesData.counts.live} LIVE NOW</span>
             </button>
           )}
+
+          <PWAInstallButton />
 
           <button
             onClick={handleTestConnection}
@@ -3457,6 +3460,8 @@ export default function App() {
           renderCrest={renderCrest}
         />
       )}
+
+      <OfflineIndicator />
     </div>
   );
 }
