@@ -1,5 +1,6 @@
 import express from 'express';
 import crypto from 'node:crypto';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -2595,6 +2596,34 @@ app.use('/api', (req, res) => {
   res.status(404).json({ error: `API route not found: ${req.originalUrl}` });
 });
 
+// Explicitly serve Web App Manifest and Service Worker with strict headers so proxies/SPA fallbacks never rewrite them
+app.get(['/manifest.json', '/manifest.webmanifest'], (_req, res) => {
+  const distManifest = path.resolve(__dirname, 'dist', 'manifest.json');
+  const publicManifest = path.resolve(__dirname, 'public', 'manifest.json');
+  const target = process.env.NODE_ENV === 'production' && fs.existsSync(distManifest) ? distManifest : publicManifest;
+  if (!fs.existsSync(target)) {
+    return res.status(404).json({ error: 'manifest.json not found' });
+  }
+  res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(target);
+});
+
+app.get('/sw.js', (_req, res) => {
+  const distSw = path.resolve(__dirname, 'dist', 'sw.js');
+  const publicSw = path.resolve(__dirname, 'public', 'sw.js');
+  const target = process.env.NODE_ENV === 'production' && fs.existsSync(distSw) ? distSw : publicSw;
+  if (!fs.existsSync(target)) {
+    return res.status(404).type('text/plain').send('Service worker not found');
+  }
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Service-Worker-Allowed', '/');
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(target);
+});
+
 if (process.env.NODE_ENV !== 'production') {
   const { createServer: createViteServer } = await import('vite');
   const vite = await createViteServer({
@@ -2604,7 +2633,10 @@ if (process.env.NODE_ENV !== 'production') {
 } else {
   const distPath = path.resolve(__dirname, 'dist');
   app.use(express.static(distPath));
-  app.get('*', (_req, res) => {
+  app.get('*', (req, res) => {
+    if (/\.(json|webmanifest|js|css|png|jpg|jpeg|svg|ico|webp|woff2?)$/i.test(req.path)) {
+      return res.status(404).end();
+    }
     res.sendFile(path.join(distPath, 'index.html'));
   });
 }
