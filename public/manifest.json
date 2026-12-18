@@ -1,10 +1,14 @@
 {
+  "id": "/",
   "name": "SurePredict",
   "short_name": "SurePredict",
-  "description": "Sports analytics, probability breakdowns, and target odds ticket generation.",
+  "description": "AI-powered live football data, match intelligence, target odds ticket generation, player statistics, and tactical analysis.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#0b132b",
+  "orientation": "any",
+  "dir": "ltr",
+  "background_color": "#ffffff",
   "theme_color": "#1d4ed8",
   "icons": [
     {
