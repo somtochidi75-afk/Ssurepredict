@@ -243,15 +243,28 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
     const a = document.createElement('a');
     a.href = url;
     a.download = `${t.ticketId || 'ticket'}.json`;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const handleExportPng = async (t: any) => {
     const id = t.ticketId || t.id;
     setExportingId(`${id}:png`);
     try {
-      await exportTicketAsPng(t);
+      const result = await exportTicketAsPng(t);
+      if (result === 'shared') {
+        setStatusMessage(`Shared ${t.ticketId || 'ticket'} PNG image.`);
+        setTimeout(() => setStatusMessage(null), 3000);
+      } else if (result === 'downloaded') {
+        setStatusMessage(`Exported ${t.ticketId || 'ticket'} PNG image.`);
+        setTimeout(() => setStatusMessage(null), 3000);
+      }
+    } catch (err: any) {
+      setStatusMessage(err?.message || 'Failed to export PNG image.');
+      setTimeout(() => setStatusMessage(null), 4000);
     } finally {
       setExportingId(null);
     }

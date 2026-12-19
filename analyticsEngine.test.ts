@@ -209,7 +209,7 @@ describe('buildGameTicket estimated success rate behavior', () => {
     assert.ok(emptyStrict.note && emptyStrict.note.includes('Lower the target rate'));
   });
 
-  it('supports Mode B (per-leg) enforcing individual leg probability threshold and stacking toward targetOdds', () => {
+  it('supports per-leg mode enforcing individual leg probability threshold and stacking toward targetOdds', () => {
     const perLegTicket = buildGameTicket(dataset, today, {
       ticketMode: 'per-leg',
       targetOdds: 2.2,
@@ -228,7 +228,7 @@ describe('buildGameTicket estimated success rate behavior', () => {
     assert.equal(perLegTicket.successRateAchieved, true);
   });
 
-  it('supports Mode A (combined) labeling and distinguishes it cleanly from per-leg mode', () => {
+  it('supports combined mode labeling and distinguishes it cleanly from per-leg mode', () => {
     const combinedTicket = buildGameTicket(dataset, today, {
       ticketMode: 'combined',
       targetOdds: 2.2,

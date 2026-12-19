@@ -12,6 +12,7 @@ import {
   Filter,
   Image,
   Layers,
+  Radio,
   RefreshCw,
   RotateCcw,
   Shuffle,
@@ -40,7 +41,7 @@ import {
   clearAllLocalTickets,
 } from '../utils/ticketStorage';
 
-export type GeneratorMode = 'combined' | 'per-leg' | 'target-odds';
+export type GeneratorMode = 'combined' | 'per-leg';
 
 interface ModeState {
   targetOdds: string;
@@ -63,19 +64,19 @@ interface TicketGeneratorSectionProps {
   allCompetitions: { id: string; name: string; count: number }[];
   currentUser: User | null;
   onRequireAuth: () => void;
+  onViewLiveCentre?: () => void;
   renderCrest: (logoUrl: string | null, teamName: string, sizeClass?: string) => React.ReactNode;
   fetchJsonWithRetry: <T = any>(url: string, options?: RequestInit) => Promise<T>;
 }
 
 const COMBINED_QUICK_RATES = [50, 60, 70, 80, 90];
 const PER_LEG_QUICK_RATES = [65, 70, 75, 80, 85, 90];
-const TARGET_ODDS_QUICK_ODDS = ['2.00', '3.50', '5.00', '10.00', '20.00', '50.00'];
 const COMBINED_QUICK_ODDS = ['1.5', '2', '3', '5', '10', '25'];
 const PER_LEG_QUICK_ODDS = ['2', '3', '5', '10', '25', '50'];
 
 function createInitialModeState(mode: GeneratorMode): ModeState {
   return {
-    targetOdds: mode === 'combined' ? '1.5' : mode === 'target-odds' ? '3.50' : '3',
+    targetOdds: mode === 'combined' ? '1.5' : '3',
     rate: 80,
     scope: 'today',
     competition: 'ALL',
@@ -94,12 +95,7 @@ function createInitialModeState(mode: GeneratorMode): ModeState {
 function recalculateTicketForMode(legs: any[], baseTicket: any, mode: GeneratorMode, targetOddsStr: string, configuredRate: number) {
   const targetNum = Math.max(1.1, Number(targetOddsStr) || 2.0);
   const targetRate = Number(baseTicket?.targetSuccessRate ?? baseTicket?.minSuccessRate ?? configuredRate) || 75;
-  const modeLabel =
-    mode === 'per-leg'
-      ? 'Each-Leg Success'
-      : mode === 'target-odds'
-      ? 'Target Odds + Per-Leg Success'
-      : 'Estimated Ticket Success';
+  const modeLabel = mode === 'per-leg' ? 'Each-Leg Success' : 'Estimated Ticket Success';
 
   if (!legs || legs.length === 0) {
     return {
@@ -141,7 +137,7 @@ function recalculateTicketForMode(legs: any[], baseTicket: any, mode: GeneratorM
     legCount: legs.length,
     targetAchieved: Math.abs(actualCombinedOdds - targetNum) / targetNum <= 0.18,
     successRateAchieved:
-      mode === 'per-leg' || mode === 'target-odds'
+      mode === 'per-leg'
         ? minLegSuccessPct >= targetRate - 0.1
         : estimatedTicketSuccessPct >= targetRate - 12 || Math.abs(estimatedTicketSuccessPct - targetRate) <= 12,
     legs,
@@ -153,6 +149,7 @@ export default function TicketGeneratorSection({
   allCompetitions,
   currentUser,
   onRequireAuth,
+  onViewLiveCentre,
   renderCrest,
   fetchJsonWithRetry,
 }: TicketGeneratorSectionProps) {
@@ -172,15 +169,6 @@ export default function TicketGeneratorSection({
       ticket: cached['per-leg'] || null,
     };
   });
-  const [targetOddsState, setTargetOddsState] = useState<ModeState>(() => {
-    const cached = loadActiveGeneratorTickets();
-    return {
-      ...createInitialModeState('target-odds'),
-      targetOdds: '3.50',
-      rate: 75,
-      ticket: cached['target-odds'] || null,
-    };
-  });
 
   const [matchSnapshots, setMatchSnapshots] = useState<Record<string, MatchSettlementSnapshot>>({});
   const [checkingOutcomes, setCheckingOutcomes] = useState(false);
@@ -190,17 +178,15 @@ export default function TicketGeneratorSection({
   const [clearAllBanner, setClearAllBanner] = useState<string | null>(null);
 
   const getState = useCallback(
-    (mode: GeneratorMode) => (mode === 'combined' ? combinedState : mode === 'per-leg' ? perLegState : targetOddsState),
-    [combinedState, perLegState, targetOddsState]
+    (mode: GeneratorMode) => (mode === 'combined' ? combinedState : perLegState),
+    [combinedState, perLegState]
   );
 
   const patchState = useCallback((mode: GeneratorMode, updater: (prev: ModeState) => ModeState) => {
     if (mode === 'combined') {
       setCombinedState(updater);
-    } else if (mode === 'per-leg') {
-      setPerLegState(updater);
     } else {
-      setTargetOddsState(updater);
+      setPerLegState(updater);
     }
   }, []);
 
@@ -213,13 +199,9 @@ export default function TicketGeneratorSection({
     saveActiveGeneratorTicket('per-leg', perLegState.ticket);
   }, [perLegState.ticket]);
 
-  useEffect(() => {
-    saveActiveGeneratorTicket('target-odds', targetOddsState.ticket);
-  }, [targetOddsState.ticket]);
-
   const allTrackedMatchIds = useMemo(() => {
     const ids = new Set<string>();
-    [combinedState.ticket, perLegState.ticket, targetOddsState.ticket].forEach((t) => {
+    [combinedState.ticket, perLegState.ticket].forEach((t) => {
       if (t && Array.isArray(t.legs)) {
         t.legs.forEach((l: any) => {
           if (l?.matchId) ids.add(String(l.matchId));
@@ -227,7 +209,7 @@ export default function TicketGeneratorSection({
       }
     });
     return Array.from(ids).sort();
-  }, [combinedState.ticket, perLegState.ticket, targetOddsState.ticket]);
+  }, [combinedState.ticket, perLegState.ticket]);
 
   const matchIdsKey = allTrackedMatchIds.join(',');
 
@@ -274,7 +256,7 @@ export default function TicketGeneratorSection({
         competition?: string;
       }
     ) => {
-      const current = mode === 'combined' ? combinedState : mode === 'per-leg' ? perLegState : targetOddsState;
+      const current = mode === 'combined' ? combinedState : perLegState;
       const nextTargetOddsStr = String(overrides?.targetOdds ?? current.targetOdds);
       const nextRate = Math.max(20, Math.min(97, Number(overrides?.rate ?? current.rate) || 75));
       const nextScope = overrides?.scope ?? current.scope;
@@ -296,7 +278,7 @@ export default function TicketGeneratorSection({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            ticketMode: mode === 'target-odds' ? 'per-leg' : mode,
+            ticketMode: mode,
             targetOdds: targetNum,
             minSuccessRate: nextRate,
             targetSuccessRate: nextRate,
@@ -312,12 +294,7 @@ export default function TicketGeneratorSection({
           ticket: {
             ...result,
             ticketMode: mode,
-            modeLabel:
-              mode === 'per-leg'
-                ? 'Each-Leg Success'
-                : mode === 'target-odds'
-                ? 'Target Odds + Per-Leg Success'
-                : 'Estimated Ticket Success',
+            modeLabel: mode === 'per-leg' ? 'Each-Leg Success' : 'Estimated Ticket Success',
           },
           loading: false,
         }));
@@ -329,7 +306,7 @@ export default function TicketGeneratorSection({
         }));
       }
     },
-    [combinedState, perLegState, targetOddsState, patchState, fetchJsonWithRetry]
+    [combinedState, perLegState, patchState, fetchJsonWithRetry]
   );
 
   const handleRegenerateForMode = useCallback(
@@ -357,7 +334,7 @@ export default function TicketGeneratorSection({
           .map((l: any) => l.matchId);
 
         const swapFloor =
-          mode === 'per-leg' || mode === 'target-odds'
+          mode === 'per-leg'
             ? current.rate
             : current.rate >= 80
             ? Math.max(75, current.rate - 2)
@@ -423,12 +400,7 @@ export default function TicketGeneratorSection({
     async (mode: GeneratorMode, localOnly = false) => {
       const current = getState(mode);
       if (!current.ticket || !current.ticket.legs || current.ticket.legs.length === 0) return;
-      const modeLabel =
-        mode === 'per-leg'
-          ? 'Each-Leg Success'
-          : mode === 'target-odds'
-          ? 'Target Odds + Per-Leg Success'
-          : 'Estimated Ticket Success';
+      const modeLabel = mode === 'per-leg' ? 'Each-Leg Success' : 'Estimated Ticket Success';
       const payload = {
         ...current.ticket,
         ticketMode: mode,
@@ -504,7 +476,6 @@ export default function TicketGeneratorSection({
         clearAllLocalTickets(currentUser?.uid);
         setCombinedState((prev) => ({ ...prev, ticket: null, error: null, saveFeedback: null }));
         setPerLegState((prev) => ({ ...prev, ticket: null, error: null, saveFeedback: null }));
-        setTargetOddsState((prev) => ({ ...prev, ticket: null, error: null, saveFeedback: null }));
 
         if (deleteCloud && currentUser) {
           const count = await deleteAllUserTickets(currentUser.uid);
@@ -528,22 +499,15 @@ export default function TicketGeneratorSection({
 
   const renderModeWorkspace = (mode: GeneratorMode) => {
     const isPerLeg = mode === 'per-leg';
-    const isTargetOdds = mode === 'target-odds';
     const state = getState(mode);
-    const quickRates = isPerLeg || isTargetOdds ? PER_LEG_QUICK_RATES : COMBINED_QUICK_RATES;
-    const quickOdds = isTargetOdds ? TARGET_ODDS_QUICK_ODDS : isPerLeg ? PER_LEG_QUICK_ODDS : COMBINED_QUICK_ODDS;
-    const minSlider = isPerLeg || isTargetOdds ? 40 : 30;
+    const quickRates = isPerLeg ? PER_LEG_QUICK_RATES : COMBINED_QUICK_RATES;
+    const quickOdds = isPerLeg ? PER_LEG_QUICK_ODDS : COMBINED_QUICK_ODDS;
+    const minSlider = isPerLeg ? 40 : 30;
     const maxSlider = 95;
-    const modeTitle = isTargetOdds
-      ? 'Target Odds + Per-Leg Success Rate Builder'
-      : isPerLeg
+    const modeTitle = isPerLeg
       ? 'Each-Leg Success Rate Generator'
       : 'Estimated Ticket Success Rate Generator';
-    const modeBadgeLabel = isTargetOdds
-      ? 'Target Odds + Per-Leg'
-      : isPerLeg
-      ? 'Each-Leg Success'
-      : 'Estimated Ticket Success';
+    const modeBadgeLabel = isPerLeg ? 'Each-Leg Success' : 'Estimated Ticket Success';
 
     const fallbackRate =
       state.ticket?.suggestedLowerRate ?? (state.rate > 55 ? Math.max(50, state.rate - 10) : 50);
@@ -576,45 +540,33 @@ export default function TicketGeneratorSection({
         {/* Left Column: Independent Configuration Controls */}
         <div
           className={`lg:col-span-5 bg-zinc-900/80 rounded-2xl p-6 space-y-5 border ${
-            isTargetOdds
-              ? 'border-cyan-500/35'
-              : isPerLeg
-              ? 'border-indigo-500/35'
-              : 'border-emerald-500/30'
+            isPerLeg ? 'border-indigo-500/35' : 'border-emerald-500/30'
           }`}
         >
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3
                 className={`text-sm font-bold uppercase tracking-wider flex items-center gap-2 ${
-                  isTargetOdds
-                    ? 'text-cyan-400'
-                    : isPerLeg
-                    ? 'text-indigo-400'
-                    : 'text-emerald-400'
+                  isPerLeg ? 'text-indigo-400' : 'text-emerald-400'
                 }`}
               >
                 <SlidersHorizontal className="w-4 h-4" />
                 <span>{modeTitle}</span>
               </h3>
               <p className="text-[11px] text-zinc-400 mt-1">
-                {isTargetOdds
-                  ? 'Set per-leg success rate threshold and exact target total odds. Pulls from Today\'s or Upcoming Games.'
-                  : isPerLeg
+                {isPerLeg
                   ? 'Every single match leg must individually satisfy your minimum per-leg success rate.'
                   : 'Builds a combined accumulator whose overall ticket probability aligns with your chosen target.'}
               </p>
             </div>
             <span
               className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider border ${
-                isTargetOdds
-                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                  : isPerLeg
+                isPerLeg
                   ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
                   : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
               }`}
             >
-              {isTargetOdds ? 'Mode C • Target Odds' : isPerLeg ? 'Mode B • Per-Leg' : 'Mode A • Overall'}
+              {isPerLeg ? 'Per-Leg Target' : 'Overall Target'}
             </span>
           </div>
 
@@ -636,11 +588,7 @@ export default function TicketGeneratorSection({
                   placeholder="e.g. 3.50"
                   aria-label={`${modeTitle} Target Total Odds`}
                   className={`w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2.5 text-sm font-mono font-bold text-white focus:outline-none ${
-                    isTargetOdds
-                      ? 'focus:border-cyan-500'
-                      : isPerLeg
-                      ? 'focus:border-indigo-500'
-                      : 'focus:border-emerald-500'
+                    isPerLeg ? 'focus:border-indigo-500' : 'focus:border-emerald-500'
                   }`}
                 />
                 <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs text-zinc-500 font-mono">x</span>
@@ -654,9 +602,7 @@ export default function TicketGeneratorSection({
                   onClick={() => patchState(mode, (prev) => ({ ...prev, targetOdds: preset }))}
                   className={`py-1.5 rounded-lg text-xs font-mono font-bold border transition ${
                     state.targetOdds === preset
-                      ? isTargetOdds
-                        ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
-                        : isPerLeg
+                      ? isPerLeg
                         ? 'bg-indigo-500/20 border-indigo-500/50 text-indigo-300'
                         : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
                       : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-white'
@@ -672,22 +618,20 @@ export default function TicketGeneratorSection({
           <div className="space-y-3 pt-1">
             <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-semibold text-zinc-300">
-                {isPerLeg || isTargetOdds ? '2. Per-Leg Minimum Success Rate' : '2. Estimated Ticket Success Rate'}
+                {isPerLeg ? '2. Per-Leg Minimum Success Rate' : '2. Estimated Ticket Success Rate'}
               </label>
               <span
                 className={`text-sm font-mono font-extrabold px-2.5 py-0.5 rounded-lg border ${
-                  isTargetOdds
-                    ? 'text-cyan-300 bg-cyan-500/10 border-cyan-500/30'
-                    : isPerLeg
+                  isPerLeg
                     ? 'text-indigo-300 bg-indigo-500/10 border-indigo-500/30'
                     : 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30'
                 }`}
               >
-                {isPerLeg || isTargetOdds ? `${state.rate}%+ / leg` : `${state.rate}%`}
+                {isPerLeg ? `${state.rate}%+ / leg` : `${state.rate}%`}
               </span>
             </div>
 
-            <div className={`grid gap-1.5 ${isPerLeg || isTargetOdds ? 'grid-cols-3 sm:grid-cols-6' : 'grid-cols-5'}`}>
+            <div className={`grid gap-1.5 ${isPerLeg ? 'grid-cols-3 sm:grid-cols-6' : 'grid-cols-5'}`}>
               {quickRates.map((rateOption) => (
                 <button
                   key={rateOption}
@@ -695,15 +639,13 @@ export default function TicketGeneratorSection({
                   onClick={() => patchState(mode, (prev) => ({ ...prev, rate: rateOption }))}
                   className={`py-2 rounded-lg text-xs font-mono font-bold border transition ${
                     state.rate === rateOption
-                      ? isTargetOdds
-                        ? 'bg-cyan-500/20 border-cyan-500/60 text-cyan-200'
-                        : isPerLeg
+                      ? isPerLeg
                         ? 'bg-indigo-500/20 border-indigo-500/60 text-indigo-200'
                         : 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
                       : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-white hover:border-zinc-700'
                   }`}
                 >
-                  {isPerLeg || isTargetOdds ? `${rateOption}%+` : `${rateOption}%`}
+                  {isPerLeg ? `${rateOption}%+` : `${rateOption}%`}
                 </button>
               ))}
             </div>
@@ -716,9 +658,9 @@ export default function TicketGeneratorSection({
                 step={1}
                 value={state.rate}
                 onChange={(e) => patchState(mode, (prev) => ({ ...prev, rate: Number(e.target.value) }))}
-                aria-label={isTargetOdds || isPerLeg ? 'Per-Leg Success Rate Slider' : 'Estimated Success Rate Slider'}
+                aria-label={isPerLeg ? 'Per-Leg Success Rate Slider' : 'Estimated Success Rate Slider'}
                 className={`flex-1 cursor-pointer h-2 bg-zinc-950 rounded-lg ${
-                  isTargetOdds ? 'accent-cyan-500' : isPerLeg ? 'accent-indigo-500' : 'accent-emerald-500'
+                  isPerLeg ? 'accent-indigo-500' : 'accent-emerald-500'
                 }`}
               />
               <div className="relative w-20 shrink-0">
@@ -736,11 +678,7 @@ export default function TicketGeneratorSection({
                   }}
                   aria-label="Custom Success Rate Input"
                   className={`w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs font-mono font-bold text-white focus:outline-none ${
-                    isTargetOdds
-                      ? 'focus:border-cyan-500'
-                      : isPerLeg
-                      ? 'focus:border-indigo-500'
-                      : 'focus:border-emerald-500'
+                    isPerLeg ? 'focus:border-indigo-500' : 'focus:border-emerald-500'
                   }`}
                 />
                 <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[11px] text-zinc-500 font-mono">%</span>
@@ -757,9 +695,7 @@ export default function TicketGeneratorSection({
                 onClick={() => patchState(mode, (prev) => ({ ...prev, scope: 'today' }))}
                 className={`py-2 px-3 rounded-lg text-xs font-semibold transition ${
                   state.scope === 'today'
-                    ? isTargetOdds
-                      ? 'bg-cyan-500 text-zinc-950 font-bold'
-                      : isPerLeg
+                    ? isPerLeg
                       ? 'bg-indigo-500 text-white font-bold'
                       : 'bg-emerald-500 text-zinc-950 font-bold'
                     : 'text-zinc-400 hover:text-white'
@@ -824,9 +760,7 @@ export default function TicketGeneratorSection({
               onClick={() => handleGenerateForMode(mode, 0, [])}
               disabled={state.loading}
               className={`w-full flex items-center justify-center gap-2 py-3.5 rounded-xl font-extrabold text-sm shadow-lg transition disabled:opacity-60 ${
-                isTargetOdds
-                  ? 'bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 text-zinc-950 shadow-cyan-500/20'
-                  : isPerLeg
+                isPerLeg
                   ? 'bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 text-white shadow-indigo-500/20'
                   : 'bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-zinc-950 shadow-emerald-500/20'
               }`}
@@ -839,7 +773,7 @@ export default function TicketGeneratorSection({
               ) : (
                 <>
                   <Ticket className="w-4 h-4" />
-                  <span>{isTargetOdds ? 'Generate Target Odds + Per-Leg Ticket' : isPerLeg ? 'Generate Each-Leg Ticket' : 'Generate Ticket'}</span>
+                  <span>{isPerLeg ? 'Generate Each-Leg Ticket' : 'Generate Ticket'}</span>
                 </>
               )}
             </button>
@@ -850,16 +784,12 @@ export default function TicketGeneratorSection({
         <div className="lg:col-span-7">
           <div
             className={`bg-zinc-900/90 rounded-2xl overflow-hidden shadow-2xl border ${
-              isTargetOdds
-                ? 'border-cyan-500/45'
-                : isPerLeg
-                ? 'border-indigo-500/40'
-                : 'border-emerald-500/35'
+              isPerLeg ? 'border-indigo-500/40' : 'border-emerald-500/35'
             }`}
           >
             <div className="px-6 py-4 bg-zinc-950/90 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 flex-wrap">
-                <Ticket className={`w-5 h-5 ${isTargetOdds ? 'text-cyan-400' : isPerLeg ? 'text-indigo-400' : 'text-emerald-400'}`} />
+                <Ticket className={`w-5 h-5 ${isPerLeg ? 'text-indigo-400' : 'text-emerald-400'}`} />
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider">
@@ -867,9 +797,7 @@ export default function TicketGeneratorSection({
                     </h3>
                     <span
                       className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border ${
-                        isTargetOdds
-                          ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                          : isPerLeg
+                        isPerLeg
                           ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
                           : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                       }`}
@@ -970,20 +898,18 @@ export default function TicketGeneratorSection({
                 <div className="py-12 text-center space-y-3">
                   <div
                     className={`w-14 h-14 rounded-2xl border flex items-center justify-center mx-auto ${
-                      isTargetOdds
-                        ? 'bg-cyan-500/10 border-cyan-500/30'
-                        : isPerLeg
+                      isPerLeg
                         ? 'bg-indigo-500/10 border-indigo-500/30'
                         : 'bg-emerald-500/10 border-emerald-500/30'
                     }`}
                   >
-                    <Sparkles className={`w-6 h-6 ${isTargetOdds ? 'text-cyan-400' : isPerLeg ? 'text-indigo-400' : 'text-emerald-400'}`} />
+                    <Sparkles className={`w-6 h-6 ${isPerLeg ? 'text-indigo-400' : 'text-emerald-400'}`} />
                   </div>
                   <div className="text-sm font-bold text-white">Configure Parameters &amp; Generate Ticket</div>
                   <p className="text-xs text-zinc-400 max-w-md mx-auto">
-                    {isTargetOdds
-                      ? `Combining per-leg success rate (${state.rate}%+) with target total odds (${state.targetOdds}x) from ${state.scope === 'today' ? "Today's Games" : "Upcoming Games"}.`
-                      : 'Select target odds and success threshold, then click Generate.'}
+                    {isPerLeg
+                      ? `Select target odds and minimum per-leg success rate (${state.rate}%+ / leg), then click Generate.`
+                      : 'Select target odds and estimated ticket success threshold, then click Generate.'}
                   </p>
                 </div>
               ) : state.ticket.legs?.length === 0 ? (
@@ -1035,13 +961,13 @@ export default function TicketGeneratorSection({
                     </div>
                     <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3">
                       <div className="text-[10px] text-zinc-500 uppercase font-bold">
-                        {isPerLeg || isTargetOdds ? 'Per-Leg Min' : 'Target Ticket %'}
+                        {isPerLeg ? 'Per-Leg Min' : 'Target Ticket %'}
                       </div>
                       <div className="text-xl font-mono font-extrabold text-white mt-0.5">
-                        {state.ticket.targetSuccessRate ?? state.rate}%{isPerLeg || isTargetOdds ? '+' : ''}
+                        {state.ticket.targetSuccessRate ?? state.rate}%{isPerLeg ? '+' : ''}
                       </div>
                       <div className="text-[10px] text-cyan-400">
-                        {isPerLeg || isTargetOdds ? `Lowest: ${state.ticket.minLegSuccessPct}%` : `Avg leg: ${state.ticket.averageLegSuccessPct}%`}
+                        {isPerLeg ? `Lowest: ${state.ticket.minLegSuccessPct}%` : `Avg leg: ${state.ticket.averageLegSuccessPct}%`}
                       </div>
                     </div>
                     <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3">
@@ -1205,7 +1131,7 @@ export default function TicketGeneratorSection({
                               <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-xs font-bold text-emerald-300">
                                 {leg.predictionLabel}
                               </span>
-                              {(isPerLeg || isTargetOdds) && (
+                              {isPerLeg && (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/30 text-[10px] font-bold text-cyan-300">
                                   <CheckCircle2 className="w-3 h-3" />
                                   <span>Meets {state.rate}%+</span>
@@ -1344,12 +1270,22 @@ export default function TicketGeneratorSection({
                         <button
                           type="button"
                           onClick={() => {
-                            exportTicketAsPng(state.ticket).catch((err) =>
-                              patchState(mode, (prev) => ({
-                                ...prev,
-                                error: err?.message || 'Failed to export PNG ticket.',
-                              }))
-                            );
+                            exportTicketAsPng(state.ticket)
+                              .then((res) => {
+                                if (res === 'shared') {
+                                  patchState(mode, (prev) => ({ ...prev, saveFeedback: 'PNG shared!' }));
+                                  setTimeout(() => patchState(mode, (prev) => ({ ...prev, saveFeedback: null })), 3000);
+                                } else if (res === 'downloaded') {
+                                  patchState(mode, (prev) => ({ ...prev, saveFeedback: 'PNG exported!' }));
+                                  setTimeout(() => patchState(mode, (prev) => ({ ...prev, saveFeedback: null })), 3000);
+                                }
+                              })
+                              .catch((err) =>
+                                patchState(mode, (prev) => ({
+                                  ...prev,
+                                  error: err?.message || 'Failed to export PNG ticket.',
+                                }))
+                              );
                           }}
                           className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-emerald-300 text-xs font-bold transition"
                         >
@@ -1378,10 +1314,9 @@ export default function TicketGeneratorSection({
                           onClick={() => {
                             const targetRate =
                               state.ticket.targetSuccessRate ?? state.ticket.minSuccessRate ?? state.rate;
-                            const headerLine =
-                              isPerLeg || isTargetOdds
-                                ? `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Per-Leg Min: ${targetRate}%+ | Lowest Leg: ${state.ticket.minLegSuccessPct}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`
-                                : `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Target Ticket: ${targetRate}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`;
+                            const headerLine = isPerLeg
+                              ? `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Per-Leg Min: ${targetRate}%+ | Lowest Leg: ${state.ticket.minLegSuccessPct}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`
+                              : `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Target Ticket: ${targetRate}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`;
                             const lines = [
                               headerLine,
                               ...(state.ticket.legs || []).map(
@@ -1421,8 +1356,11 @@ export default function TicketGeneratorSection({
                             const a = document.createElement('a');
                             a.href = url;
                             a.download = `${state.ticket.ticketId || 'ticket'}.json`;
+                            a.rel = 'noopener';
+                            document.body.appendChild(a);
                             a.click();
-                            URL.revokeObjectURL(url);
+                            document.body.removeChild(a);
+                            setTimeout(() => URL.revokeObjectURL(url), 10000);
                           }}
                           className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-cyan-300 text-xs font-bold transition"
                         >
@@ -1459,11 +1397,21 @@ export default function TicketGeneratorSection({
             <span>Odds &amp; Game Ticket Generator</span>
           </h2>
           <p className="text-zinc-400 text-sm">
-            Choose between Estimated Ticket Success Rate or Each-Leg Success Rate above, or use the Target Odds + Per-Leg Success Rate Builder directly underneath.
+            Choose either Estimated Ticket Success Rate or Each-Leg Success Rate to build your ticket directly.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          {onViewLiveCentre && (
+            <button
+              type="button"
+              onClick={onViewLiveCentre}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-200 font-semibold transition"
+            >
+              <Radio className="w-3.5 h-3.5 text-emerald-400" />
+              <span>View Live Match Centre</span>
+            </button>
+          )}
           <span className="px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 font-medium">
             Today: <strong className="text-emerald-400 font-mono">{counts.today}</strong> games
           </span>
@@ -1534,90 +1482,78 @@ export default function TicketGeneratorSection({
         </div>
       )}
 
-      {/* Modes A & B Switcher Pills (Estimated Ticket Success vs Each-Leg Success) */}
-      <div
-        role="tablist"
-        aria-label="Ticket Generator Modes"
-        className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-zinc-900/70 border border-zinc-800 p-2 rounded-2xl"
-      >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeMode === 'combined'}
-          onClick={() => setActiveMode('combined')}
-          className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-xl border text-left transition ${
-            activeMode === 'combined'
-              ? 'bg-emerald-500/15 border-emerald-500/60 text-white shadow-lg shadow-emerald-500/10'
-              : 'bg-zinc-950/60 border-zinc-800/80 text-zinc-400 hover:text-white'
-          }`}
+      {/* CHOOSE GENERATOR TYPE */}
+      <div className="space-y-2.5">
+        <div className="text-[11px] font-bold uppercase tracking-wider text-zinc-400 px-1">
+          CHOOSE GENERATOR TYPE
+        </div>
+        <div
+          role="tablist"
+          aria-label="Choose Generator Type"
+          className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-zinc-900/70 border border-zinc-800 p-2 rounded-2xl"
         >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border bg-emerald-500/20 border-emerald-500/50 text-emerald-300">
-              <Target className="w-4 h-4" />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === 'combined'}
+            onClick={() => setActiveMode('combined')}
+            className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-xl border text-left transition ${
+              activeMode === 'combined'
+                ? 'bg-emerald-500/15 border-emerald-500/60 text-white shadow-lg shadow-emerald-500/10'
+                : 'bg-zinc-950/60 border-zinc-800/80 text-zinc-400 hover:text-white'
+            }`}
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border bg-emerald-500/20 border-emerald-500/50 text-emerald-300">
+                <Target className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold truncate">Estimated Ticket Success Rate</div>
+                <div className="text-[11px] text-zinc-400 truncate">
+                  Overall target ({combinedState.rate}% • {combinedState.targetOdds}x)
+                </div>
+              </div>
             </div>
-            <div className="min-w-0">
-              <div className="text-sm font-extrabold truncate">Estimated Ticket Success Rate</div>
-              <div className="text-[11px] text-zinc-400 truncate">Overall target ({combinedState.rate}% • {combinedState.targetOdds}x)</div>
-            </div>
-          </div>
-          {combinedState.ticket?.legs?.length > 0 && (
             <span className="shrink-0 px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-[10px] font-mono font-bold text-emerald-300">
-              {combinedState.ticket.legs.length} legs
+              {combinedState.ticket?.legs?.length > 0
+                ? `${combinedState.ticket.legs.length} ${combinedState.ticket.legs.length === 1 ? 'leg' : 'legs'}`
+                : '2 legs'}
             </span>
-          )}
-        </button>
+          </button>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeMode === 'per-leg'}
-          onClick={() => setActiveMode('per-leg')}
-          className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-xl border text-left transition ${
-            activeMode === 'per-leg'
-              ? 'bg-indigo-500/15 border-indigo-500/60 text-white shadow-lg shadow-indigo-500/10'
-              : 'bg-zinc-950/60 border-zinc-800/80 text-zinc-400 hover:text-white'
-          }`}
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border bg-indigo-500/20 border-indigo-500/50 text-indigo-300">
-              <Layers className="w-4 h-4" />
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === 'per-leg'}
+            onClick={() => setActiveMode('per-leg')}
+            className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-xl border text-left transition ${
+              activeMode === 'per-leg'
+                ? 'bg-indigo-500/15 border-indigo-500/60 text-white shadow-lg shadow-indigo-500/10'
+                : 'bg-zinc-950/60 border-zinc-800/80 text-zinc-400 hover:text-white'
+            }`}
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border bg-indigo-500/20 border-indigo-500/50 text-indigo-300">
+                <Layers className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold truncate">Each-Leg Success Rate</div>
+                <div className="text-[11px] text-zinc-400 truncate">
+                  Every leg &ge; {perLegState.rate}% ({perLegState.targetOdds}x)
+                </div>
+              </div>
             </div>
-            <div className="min-w-0">
-              <div className="text-sm font-extrabold truncate">Each-Leg Success Rate</div>
-              <div className="text-[11px] text-zinc-400 truncate">Every leg &ge; {perLegState.rate}% ({perLegState.targetOdds}x)</div>
-            </div>
-          </div>
-          {perLegState.ticket?.legs?.length > 0 && (
             <span className="shrink-0 px-2 py-0.5 rounded-md bg-indigo-500/20 border border-indigo-500/40 text-[10px] font-mono font-bold text-indigo-300">
-              {perLegState.ticket.legs.length} legs
+              {perLegState.ticket?.legs?.length > 0
+                ? `${perLegState.ticket.legs.length} ${perLegState.ticket.legs.length === 1 ? 'leg' : 'legs'}`
+                : '4 legs'}
             </span>
-          )}
-        </button>
+          </button>
+        </div>
       </div>
 
       <div className={activeMode === 'combined' ? 'block' : 'hidden'}>{renderModeWorkspace('combined')}</div>
       <div className={activeMode === 'per-leg' ? 'block' : 'hidden'}>{renderModeWorkspace('per-leg')}</div>
-
-      {/* 3rd Generator Section directly underneath Modes A & B */}
-      <section className="pt-6 border-t border-zinc-800/90 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <h3 className="text-lg font-extrabold text-cyan-400 flex items-center gap-2">
-              <Sparkles className="w-5 h-5" />
-              <span>Target Odds + Per-Leg Success Rate Builder</span>
-            </h3>
-            <p className="text-xs text-zinc-400">
-              Combine qualifying legs meeting your per-leg success rate threshold so total ticket odds hit your target from Today&apos;s Games or Upcoming Games.
-            </p>
-          </div>
-          {targetOddsState.ticket?.legs?.length > 0 && (
-            <span className="px-3 py-1 rounded-xl bg-cyan-500/15 border border-cyan-500/40 text-xs font-mono font-bold text-cyan-300 self-start sm:self-auto">
-              {targetOddsState.ticket.actualCombinedOdds}x • {targetOddsState.ticket.legs.length} legs
-            </span>
-          )}
-        </div>
-        {renderModeWorkspace('target-odds')}
-      </section>
     </div>
   );
 }

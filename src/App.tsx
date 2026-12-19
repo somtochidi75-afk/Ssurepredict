@@ -2473,6 +2473,7 @@ export default function App() {
                 setAuthInitialTab('signin');
                 setIsAuthModalOpen(true);
               }}
+              onViewLiveCentre={() => setActiveTab('live-centre')}
               renderCrest={renderCrest}
               fetchJsonWithRetry={fetchJsonWithRetry}
             />

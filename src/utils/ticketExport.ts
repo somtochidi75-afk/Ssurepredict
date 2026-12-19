@@ -15,7 +15,7 @@ export interface ExportableTicketLeg {
 
 export interface ExportableTicket {
   ticketId?: string;
-  ticketMode?: 'combined' | 'per-leg' | 'target-odds';
+  ticketMode?: 'combined' | 'per-leg' | string;
   modeLabel?: string;
   generatedAt?: string;
   createdAt?: string;
@@ -40,11 +40,7 @@ function getNormalizedTicketMeta(ticket: ExportableTicket) {
     ticket.ticketMode === 'per-leg' || ticket.ticketMode === 'target-odds' ? 'per-leg' : 'combined';
   const modeLabel =
     ticket.modeLabel ||
-    (ticket.ticketMode === 'target-odds'
-      ? 'Target Odds + Per-Leg Success'
-      : ticketMode === 'per-leg'
-        ? 'Each-Leg Success'
-        : 'Estimated Ticket Success');
+    (ticketMode === 'per-leg' ? 'Each-Leg Success' : 'Estimated Ticket Success');
   const combinedOdds = Number(ticket.actualCombinedOdds ?? ticket.totalOdds ?? 1);
   const targetOdds = Number(ticket.targetOdds ?? combinedOdds);
   const estCombinedSuccess = Number(
@@ -310,13 +306,29 @@ export function exportTicketAsPdf(ticket: ExportableTicket): void {
   const a = document.createElement('a');
   a.href = url;
   a.download = `${meta.ticketId}.pdf`;
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-export async function exportTicketAsPng(ticket: ExportableTicket): Promise<void> {
+export type PngExportResult = 'shared' | 'downloaded' | 'cancelled';
+
+function isMobileOrStandaloneApp(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const isMobileUa = /android|iphone|ipad|ipod|wv|webview/i.test(ua);
+  const isStandalone =
+    typeof window !== 'undefined' &&
+    Boolean(
+      window.matchMedia?.('(display-mode: standalone)').matches ||
+        (window.navigator as unknown as { standalone?: boolean }).standalone === true
+    );
+  return isMobileUa || isStandalone;
+}
+
+export async function exportTicketAsPng(ticket: ExportableTicket): Promise<PngExportResult> {
   const meta = getNormalizedTicketMeta(ticket);
   const width = 880;
   const padding = 36;
@@ -451,12 +463,42 @@ export async function exportTicketAsPng(ticket: ExportableTicket): Promise<void>
   const blob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed to render PNG image.'))), 'image/png');
   });
+  const fileName = `${meta.ticketId}.png`;
+
+  if (
+    isMobileOrStandaloneApp() &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof File !== 'undefined'
+  ) {
+    try {
+      const file = new File([blob], fileName, { type: 'image/png' });
+      const canShareFiles =
+        typeof navigator.canShare === 'function' ? navigator.canShare({ files: [file] }) : true;
+      if (canShareFiles) {
+        await navigator.share({
+          files: [file],
+          title: `SurePredict Ticket ${meta.ticketId}`,
+          text: `${meta.ticketId} • ${meta.combinedOdds.toFixed(2)}x (${meta.modeLabel})`,
+        });
+        return 'shared';
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        return 'cancelled';
+      }
+      // Fall through to safe anchor download below if share sheet fails or is unsupported
+    }
+  }
+
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${meta.ticketId}.png`;
+  a.download = fileName;
+  a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return 'downloaded';
 }
