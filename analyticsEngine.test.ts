@@ -9,6 +9,7 @@ import {
   type NormalizedMatch,
   type OddsSelection,
 } from './analyticsEngine.ts';
+import { formatWhyProbabilityLines } from './src/utils/formatWhyProbability.ts';
 
 function makeMatch(id: string, date: string, compId = 'eng.1'): NormalizedMatch {
   return {
@@ -437,16 +438,18 @@ describe('SportyBet market expansion and H2H/form/positional probability calcula
     }
 
     for (const sel of expanded) {
+      const lines = (sel.whyProbability || '').split('\n').filter(Boolean);
       assert.ok(
         sel.whyProbability &&
-          sel.whyProbability.includes('Head-to-head:') &&
-          sel.whyProbability.includes('Form (') &&
-          sel.whyProbability.includes('Keepers:') &&
-          sel.whyProbability.includes('Defenders:') &&
-          sel.whyProbability.includes('Midfielders:') &&
-          sel.whyProbability.includes('Wingers & Strikers:') &&
+          lines.length >= 3 &&
+          lines.length <= 6 &&
+          sel.whyProbability.includes('Needs:') &&
+          sel.whyProbability.includes('Why ') &&
+          sel.whyProbability.includes('Main risk:') &&
+          !sel.whyProbability.includes('Keepers:') &&
+          !sel.whyProbability.includes('Wingers') &&
           !sel.whyProbability.includes('Poisson xG'),
-        `Missing plain-English whyProbability breakdown on ${sel.id}`
+        `Unexpected whyProbability breakdown on ${sel.id}: ${sel.whyProbability}`
       );
     }
 
@@ -460,6 +463,51 @@ describe('SportyBet market expansion and H2H/form/positional probability calcula
       competition: 'ALL',
     });
     assert.ok(ticket.legs.length >= 1);
-    assert.ok(ticket.legs[0].whyProbability && ticket.legs[0].whyProbability.includes('Head-to-head:'));
+    assert.ok(
+      ticket.legs[0].whyProbability &&
+        ticket.legs[0].whyProbability.includes('Needs:') &&
+        ticket.legs[0].whyProbability.includes('Main risk:')
+    );
+
+    // Ensure 1X2 & GG/NG explains both winning AND GG/NG (not just GG/NG)
+    const comboGG = expanded.find((s) => s.marketLabel === '1X2 & GG/NG' && s.selectionKey === '1_GG');
+    assert.ok(comboGG?.whyProbability?.includes('wins AND both teams score'));
+    const comboNG = expanded.find((s) => s.marketLabel === '1X2 & GG/NG' && s.selectionKey === '1_NG');
+    assert.ok(comboNG?.whyProbability?.includes('wins AND keeps a clean sheet'));
+
+    // Ensure formatWhyProbabilityLines handles team names containing "ng" on 1X2 & GG/NG
+    const sportingCombo = formatWhyProbabilityLines({
+      homeTeam: 'Sporting CP',
+      awayTeam: 'Porto',
+      marketLabel: '1X2 & GG/NG',
+      selectionLabel: 'Sporting CP Win & GG',
+      probabilityPct: 35,
+    });
+    assert.equal(sportingCombo.length, 3);
+    assert.ok(sportingCombo[0].includes('Sporting CP wins AND both teams score'));
+
+    // Ensure legacy jargon/promo copy is replaced and long outputs are capped at 6 lines
+    const replacedLegacy = formatWhyProbabilityLines({
+      homeTeam: 'Arsenal',
+      awayTeam: 'Chelsea',
+      marketLabel: 'Double Chance',
+      selectionLabel: 'Arsenal or Draw (1X)',
+      probabilityPct: 82,
+      whyProbability: 'Guaranteed banker! Keepers: elite. Wingers dominate.\nPoisson xG model agrees.',
+    });
+    assert.equal(replacedLegacy.length, 3);
+    assert.ok(replacedLegacy[0].includes('Arsenal wins or the match ends in a draw'));
+    assert.ok(!replacedLegacy.join(' ').toLowerCase().includes('banker'));
+    assert.ok(!replacedLegacy.join(' ').toLowerCase().includes('wingers'));
+
+    const cappedLines = formatWhyProbabilityLines({
+      homeTeam: 'Arsenal',
+      awayTeam: 'Chelsea',
+      marketLabel: 'Over/Under',
+      selectionLabel: 'Over 1.5 Goals',
+      probabilityPct: 78,
+      whyProbability: Array.from({ length: 12 }, (_, idx) => `Line ${idx + 1}: Simple note.`).join('\n'),
+    });
+    assert.equal(cappedLines.length, 6);
   });
 });

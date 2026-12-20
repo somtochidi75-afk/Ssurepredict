@@ -40,6 +40,7 @@ import {
   deleteLocalTicket,
   clearAllLocalTickets,
 } from '../utils/ticketStorage';
+import { formatWhyProbabilityLines } from '../utils/formatWhyProbability';
 
 export type GeneratorMode = 'combined' | 'per-leg';
 
@@ -1182,40 +1183,20 @@ export default function TicketGeneratorSection({
                                 <span>Why This Pick Got {leg.probabilityPct}%</span>
                               </div>
                               <div className="space-y-1.5 leading-relaxed text-zinc-300">
-                                {(() => {
-                                  const rawWhy = String(leg.whyProbability || '');
-                                  const isLegacyRobotic =
-                                    !rawWhy ||
-                                    rawWhy.includes('Poisson xG') ||
-                                    rawWhy.includes('GK/DEF/MID/WING/ST') ||
-                                    rawWhy.includes('Bayesian');
-                                  const textToRender = isLegacyRobotic
-                                    ? [
-                                        `Why ${leg.predictionLabel || leg.shortPick} (${leg.probabilityPct}%): Looking at both squads' current strength and scoring pace, this outcome has a strong everyday chance of landing.`,
-                                        `Head-to-head: Factored in how these two clubs usually match up when they meet.`,
-                                        `Form (${leg.competition} vs. league/other games): Compared their recent run in ${leg.competition} alongside their league and other competition results.`,
-                                        `Keepers: Checked goalkeeper saves and recent clean-sheet runs over the last 5+ games.`,
-                                        `Defenders: Looked at tackles, physical duels, cards, and goals given up recently.`,
-                                        `Midfielders: Factored in passing control, assists, and box-to-box workrate.`,
-                                        `Wingers & Strikers: Checked wide dribbles, shots on target, and recent finishing form.`,
-                                      ].join('\n')
-                                    : rawWhy;
-
-                                  return textToRender.split('\n').filter(Boolean).map((line, i) => {
-                                    const colonIdx = line.indexOf(':');
-                                    if (colonIdx > 0 && colonIdx < 52) {
-                                      const prefix = line.slice(0, colonIdx);
-                                      const rest = line.slice(colonIdx + 1).trim();
-                                      return (
-                                        <p key={i}>
-                                          <strong className="text-white font-semibold">{prefix}:</strong>{' '}
-                                          <span>{rest}</span>
-                                        </p>
-                                      );
-                                    }
-                                    return <p key={i}>{line}</p>;
-                                  });
-                                })()}
+                                {formatWhyProbabilityLines(leg).map((line, i) => {
+                                  const colonIdx = line.indexOf(':');
+                                  if (colonIdx > 0 && colonIdx < 28) {
+                                    const prefix = line.slice(0, colonIdx);
+                                    const rest = line.slice(colonIdx + 1).trim();
+                                    return (
+                                      <p key={i}>
+                                        <strong className="text-white font-semibold">{prefix}:</strong>{' '}
+                                        <span>{rest}</span>
+                                      </p>
+                                    );
+                                  }
+                                  return <p key={i}>{line}</p>;
+                                })}
                               </div>
                             </div>
                           )}

@@ -1878,77 +1878,188 @@ function buildWhyProbability(
   selectionLabel: string,
   estProb: number
 ): string {
+  const home = match.homeTeam;
+  const away = match.awayTeam;
   const expH = round1(report.goalsAnalysis.expectedHomeGoals);
   const expA = round1(report.goalsAnalysis.expectedAwayGoals);
   const expTot = round1(report.goalsAnalysis.expectedTotalGoals);
+  const homeCS = report.cleanSheetAnalysis.homeCleanSheetRate ?? 25;
+  const awayCS = report.cleanSheetAnalysis.awayCleanSheetRate ?? 25;
   const mUpper = marketLabel.toUpperCase();
   const sUpper = selectionLabel.toUpperCase();
+  const homeUpper = home.toUpperCase();
+  const awayUpper = away.toUpperCase();
 
-  let angleLine = '';
-  if (mUpper.includes('CORNERS')) {
-    const expCorners = report.cornersAnalysis.expectedTotalCorners;
-    angleLine = `Why ${selectionLabel} (${estProb}%): Both teams push wide and win plenty of corners${
-      expCorners ? ` (around ${Math.round(expCorners)} corners expected in total)` : ''
-    }, which lines up well with this corner pick.`;
-  } else if (mUpper.includes('OVER/UNDER') && sUpper.includes('OVER')) {
-    angleLine = `Why ${selectionLabel} (${estProb}%): Both sides create enough chances to keep the scoreboard moving (around ${expTot} total goals expected — roughly ${expH} for ${match.homeTeam} and ${expA} for ${match.awayTeam}), so clearing this goal line looks solid.`;
-  } else if (mUpper.includes('OVER/UNDER') && sUpper.includes('UNDER')) {
-    angleLine = `Why ${selectionLabel} (${estProb}%): This sets up as a tighter, more careful game (around ${expTot} goals expected), which keeps the final score under this mark most of the time.`;
-  } else if (mUpper.includes('GG/NG') && (sUpper.includes('GG') || sUpper.includes('BOTH'))) {
-    angleLine = `Why ${selectionLabel} (${estProb}%): Neither defense shuts teams out every week, and both attacks average decent goals (${expH} vs ${expA} projected here), so both teams finding the net is a strong shout.`;
-  } else if (mUpper.includes('GG/NG')) {
-    angleLine = `Why ${selectionLabel} (${estProb}%): At least one side keeps things very tight at the back (${
-      report.cleanSheetAnalysis.homeCleanSheetRate ?? 25
-    }% vs ${
-      report.cleanSheetAnalysis.awayCleanSheetRate ?? 25
-    }% clean sheets lately), making a shutout likely.`;
-  } else if (mUpper.includes('1UP') || mUpper.includes('2UP')) {
-    const leadGoals = mUpper.includes('2UP') ? 'two goals ahead' : 'a goal ahead';
-    const leaderTeam =
-      sUpper.includes(match.awayTeam.toUpperCase()) || sUpper.includes('(2)')
-        ? match.awayTeam
-        : match.homeTeam;
-    angleLine = `Why ${selectionLabel} (${estProb}%): Even if the match turns messy late on, ${leaderTeam} look strong enough to go ${leadGoals} at some point, which cashes this early-payout pick.`;
+  let needs = `${selectionLabel} lands based on the 90-minute result.`;
+  let why = `Projected goals (${home} ~${expH}, ${away} ~${expA}) and match pricing place this outcome around ${estProb}%.`;
+  let risk = `An unexpected swing or early goal going against ${selectionLabel}.`;
+
+  if (mUpper.includes('DOUBLE CHANCE') && mUpper.includes('OVER/UNDER')) {
+    const lineMatch = selectionLabel.match(/(\d+\.5)/);
+    const minGoals = lineMatch ? Math.floor(Number(lineMatch[1])) + 1 : 2;
+    const is1X = sUpper.includes('1X');
+    const isX2 = sUpper.includes('X2');
+    const resultNeed = is1X
+      ? `${home} wins or draws`
+      : isX2
+      ? `${away} wins or draws`
+      : `either side wins (no draw)`;
+    const resultRisk = is1X ? `${away} wins` : isX2 ? `${home} wins` : `the match ends in a draw`;
+    needs = `${resultNeed} AND at least ${minGoals} total goals are scored.`;
+    why = `Projected scoring (${expH}–${expA}, around ${expTot} total) hits both conditions together about ${estProb}% of the time.`;
+    risk = `Fewer than ${minGoals} goals are scored, or ${resultRisk}.`;
   } else if (mUpper.includes('DOUBLE CHANCE')) {
-    angleLine = `Why ${selectionLabel} (${estProb}%): You're covered on two out of three match results here, and the teams' current form (${match.homeTeam} ~${expH} goals vs ${match.awayTeam} ~${expA}) strongly backs avoiding the upset.`;
+    if (sUpper.includes('1X') || (sUpper.includes('DRAW') && sUpper.includes(homeUpper))) {
+      needs = `${home} wins or the match ends in a draw.`;
+      why = `Two of the three results win this leg, with projected goals at ${home} ~${expH} vs ${away} ~${expA}, covering ${estProb}% of outcomes.`;
+      risk = `${away} wins the match outright.`;
+    } else if (sUpper.includes('X2') || (sUpper.includes('DRAW') && sUpper.includes(awayUpper))) {
+      needs = `${away} wins or the match ends in a draw.`;
+      why = `Two of the three results win this leg, with projected goals at ${away} ~${expA} vs ${home} ~${expH}, covering ${estProb}% of outcomes.`;
+      risk = `${home} wins the match outright.`;
+    } else {
+      needs = `Either ${home} or ${away} wins (no draw).`;
+      why = `Any winning result lands the pick, and projected goals (${expH}–${expA}) favor one side pulling ahead ${estProb}% of the time.`;
+      risk = `The match ends level in a draw.`;
+    }
+  } else if (mUpper.includes('DRAW NO BET') || sUpper.includes('DNB')) {
+    const pickAway = sUpper.includes(awayUpper) && !sUpper.includes(homeUpper);
+    const team = pickAway ? away : home;
+    const opp = pickAway ? home : away;
+    const tExp = pickAway ? expA : expH;
+    const oExp = pickAway ? expH : expA;
+    needs = `${team} wins. If it ends in a draw, this leg is void (money back).`;
+    why = `With draws removed, projected goals (${tExp} vs ${oExp}) put ${team} at ${estProb}% to beat ${opp}.`;
+    risk = `${opp} wins outright (a draw just refunds this leg).`;
+  } else if (mUpper.includes('HANDICAP')) {
+    const pickAway =
+      (/\b\(2\)\b|\(2\)|\bAWAY\b/i.test(selectionLabel) && !/\b\(1\)\b|\(1\)|\bHOME\b/i.test(selectionLabel)) ||
+      (sUpper.includes(awayUpper) && !sUpper.includes(homeUpper));
+    const team = pickAway ? away : home;
+    const opp = pickAway ? home : away;
+    const tExp = pickAway ? expA : expH;
+    const oExp = pickAway ? expH : expA;
+    const spreadMatch = selectionLabel.match(/\(([+-]?\d+(?:\.\d+)?)\)/);
+    const spread = spreadMatch ? Number(spreadMatch[1]) : 0;
+    if (spread === 0) {
+      needs = `${team} wins. If it ends in a draw, this leg is void (money back).`;
+      why = `The level handicap removes draws, leaving projected goals (${tExp} vs ${oExp}) at ${estProb}% for ${team}.`;
+      risk = `${opp} wins outright.`;
+    } else if (spread < 0) {
+      const margin = Math.floor(Math.abs(spread)) + 1;
+      needs = `${team} wins by ${margin} or more goal${margin === 1 ? '' : 's'}.`;
+      why = `Starting behind makes this harder, and projected goals (${tExp} vs ${oExp}) clear that gap ${estProb}% of the time.`;
+      risk =
+        margin <= 1
+          ? `${team} fails to win (draws or loses).`
+          : `${team} fails to win, or wins by only ${margin - 1} goal${margin - 1 === 1 ? '' : 's'}.`;
+    } else if (spread >= 1 && /0:1|1:0/.test(mUpper)) {
+      needs = `${team} wins or draws (with the +1 handicap head start).`;
+      why = `That 1-goal head start covers both wins and draws, matching ${estProb}% of our projections (${expH}–${expA} goals).`;
+      risk = `${opp} wins the match outright.`;
+    } else {
+      const maxLoss = Math.floor(spread);
+      if (maxLoss === 0) {
+        needs = `${team} wins or draws.`;
+        why = `The half-goal cushion covers both wins and draws, placing this at ${estProb}% (${tExp} vs ${oExp} projected goals).`;
+        risk = `${opp} wins the match outright.`;
+      } else {
+        needs = `${team} wins, draws, or loses by no more than ${maxLoss} goal${maxLoss === 1 ? '' : 's'}.`;
+        why = `The goal cushion protects against a narrow defeat, placing this at ${estProb}% (${tExp} vs ${oExp} projected goals).`;
+        risk = `${opp} wins by ${maxLoss + 1} or more goals.`;
+      }
+    }
+  } else if (mUpper.includes('1X2') && mUpper.includes('GG/NG')) {
+    const pickAway =
+      (/\b\(2\)\b|\(2\)|\bAWAY\b/i.test(selectionLabel) && !/\b\(1\)\b|\(1\)|\bHOME\b/i.test(selectionLabel)) ||
+      (sUpper.includes(awayUpper) && !sUpper.includes(homeUpper));
+    const team = pickAway ? away : home;
+    const opp = pickAway ? home : away;
+    const wantsGG = /\bGG\b/i.test(selectionLabel) && !/\bNG\b/i.test(selectionLabel);
+    needs = wantsGG
+      ? `${team} wins AND both teams score.`
+      : `${team} wins AND keeps a clean sheet.`;
+    why = `Needing both parts together sets the chance at ${estProb}% based on projected goals (${expH}–${expA}).`;
+    risk = wantsGG
+      ? `${team} fails to win, or ${opp} fails to score.`
+      : `${team} fails to win, or ${opp} scores at least once.`;
+  } else if (mUpper.includes('OVER/UNDER') && sUpper.includes('OVER')) {
+    const lineMatch = selectionLabel.match(/(\d+\.5)/);
+    const line = lineMatch ? Number(lineMatch[1]) : 1.5;
+    const minGoals = Math.floor(line) + 1;
+    needs = `At least ${minGoals} total goals scored in the match.`;
+    why = `Both sides together project around ${expTot} goals (${home} ~${expH}, ${away} ~${expA}), clearing ${line} goals about ${estProb}% of the time.`;
+    risk = `A tight, low-scoring game ending with ${minGoals - 1} or fewer goals.`;
+  } else if (mUpper.includes('OVER/UNDER') && sUpper.includes('UNDER')) {
+    const lineMatch = selectionLabel.match(/(\d+\.5)/);
+    const line = lineMatch ? Number(lineMatch[1]) : 3.5;
+    const maxGoals = Math.floor(line);
+    needs = `${maxGoals} or fewer total goals scored in the match.`;
+    why = `Projected scoring sits around ${expTot} goals total (${expH}–${expA}), staying under ${line} roughly ${estProb}% of the time.`;
+    risk = `An open match or early goal rush pushing the total past ${maxGoals}.`;
+  } else if (mUpper.includes('GG/NG') && (/\bGG\b/i.test(selectionLabel) || sUpper.includes('BOTH'))) {
+    needs = `Both ${home} and ${away} score at least 1 goal each.`;
+    why = `Projected scoring (${home} ~${expH}, ${away} ~${expA}) gives both teams a solid shot to score, around ${estProb}%.`;
+    risk = `Either side keeps a clean sheet (a 1–0, 2–0, or 0–0 finish).`;
+  } else if (mUpper.includes('GG/NG')) {
+    needs = `At least one team fails to score (a clean sheet).`;
+    why = `Recent clean-sheet rates (${homeCS}% vs ${awayCS}%) and projected scoring (${expH}–${expA}) put a shutout around ${estProb}%.`;
+    risk = `Both teams manage to score at least once.`;
+  } else if (mUpper.includes('1UP') || mUpper.includes('2UP')) {
+    const is2Up = mUpper.includes('2UP');
+    const pickAway = sUpper.includes(awayUpper) || sUpper.includes('(2)');
+    const team = pickAway ? away : home;
+    const opp = pickAway ? home : away;
+    const tExp = pickAway ? expA : expH;
+    const oExp = pickAway ? expH : expA;
+    needs = `${team} leads by ${is2Up ? '2 goals' : '1 goal'} at any point (pays early even if pegged back).`;
+    why = `Projected scoring (${tExp} vs ${oExp}) puts ${team} hitting that lead roughly ${estProb}% of the time.`;
+    risk = is2Up
+      ? `The match stays tight and ${team} never gets 2 goals clear.`
+      : `${opp} stays in front and never lets ${team} take the lead.`;
+  } else if (mUpper.includes('CORNERS')) {
+    const expCorners = report.cornersAnalysis.expectedTotalCorners;
+    const lineMatch = selectionLabel.match(/(\d+\.5)/);
+    const line = lineMatch ? Number(lineMatch[1]) : 3.5;
+    const isOver = sUpper.includes('OVER');
+    const halfText = sUpper.includes('1ST HALF') || sUpper.includes('1H') ? ' in the first half' : ' in the match';
+    needs = isOver
+      ? `At least ${Math.floor(line) + 1} corners${halfText}.`
+      : `${Math.floor(line)} or fewer corners${halfText}.`;
+    why = `Recent corner numbers${
+      expCorners ? ` (~${Math.round(expCorners)} expected full match)` : ''
+    } put this around ${estProb}%.`;
+    risk = isOver
+      ? `A slow stretch with fewer attacks near the box.`
+      : `Heavy pressure leading to quick back-to-back corners.`;
+  } else if (sUpper.includes('DRAW')) {
+    needs = `The match finishes level after 90 minutes.`;
+    why = `Projected goals look close (${expH} vs ${expA}), placing the draw around ${estProb}%.`;
+    risk = `Either side grabs a winning goal.`;
   } else {
-    const leaderTeam =
-      report.probabilities.homeWin >= report.probabilities.awayWin
-        ? match.homeTeam
-        : match.awayTeam;
-    angleLine = `Why ${selectionLabel} (${estProb}%): Right now ${leaderTeam} look the sharper side on form and squad balance (most likely score ${report.probabilities.mostLikelyScore}), which explains why this pick carries a ${estProb}% shot.`;
+    const pickAway =
+      (/\b\(2\)\b|\(2\)|\bAWAY\b/i.test(selectionLabel) && !/\b\(1\)\b|\(1\)|\bHOME\b/i.test(selectionLabel)) ||
+      (sUpper.includes(awayUpper) && !sUpper.includes(homeUpper));
+    const team = pickAway ? away : home;
+    const opp = pickAway ? home : away;
+    const tExp = pickAway ? expA : expH;
+    const oExp = pickAway ? expH : expA;
+    needs = `${team} wins inside 90 minutes.`;
+    why = `Projected scoring favors ${team} (${tExp} vs ${oExp}, most likely score ${report.probabilities.mostLikelyScore}), giving it a ${estProb}% chance.`;
+    risk = `A draw or a win for ${opp}.`;
   }
 
+  const lines = [`Needs: ${needs}`, `Why ${estProb}%: ${why}`];
+
   const h2hMeetings = report.h2hAnalysis.meetingsCount;
-  const latestH2H = report.h2hAnalysis.recentMeetings[0];
-  const h2hLine =
-    h2hMeetings > 0
-      ? `Head-to-head: Across their last ${h2hMeetings} meeting${
-          h2hMeetings === 1 ? '' : 's'
-        }, ${match.homeTeam} won ${report.h2hAnalysis.homeWins}, ${
-          match.awayTeam
-        } won ${report.h2hAnalysis.awayWins}, and ${report.h2hAnalysis.draws} ended in a draw (averaging ${round1(
-          report.h2hAnalysis.avgTotalGoals ?? expTot
-        )} goals per game${
-          latestH2H
-            ? `; last time out finished ${latestH2H.homeTeam} ${latestH2H.homeScore}-${latestH2H.awayScore} ${latestH2H.awayTeam}`
-            : ''
-        }).`
-      : `Head-to-head: These two clubs haven't met recently in our match log, so this call leans mainly on how both squads are playing right now.`;
+  if (h2hMeetings > 0) {
+    lines.push(
+      `Past meetings: In their last ${h2hMeetings} meeting${h2hMeetings === 1 ? '' : 's'}, ${home} won ${report.h2hAnalysis.homeWins}, ${away} won ${report.h2hAnalysis.awayWins}, with ${report.h2hAnalysis.draws} draw${report.h2hAnalysis.draws === 1 ? '' : 's'}.`
+    );
+  }
 
-  const formLine = `Form (${match.competition} vs. league/other games): ${
-    report.factorBreakdown?.laymanFormSummary ||
-    report.factorBreakdown?.formSummary ||
-    `${match.homeTeam} (${match.homeForm || 'steady'}) vs ${match.awayTeam} (${match.awayForm || 'steady'})`
-  }.`;
-
-  const playersBlock =
-    report.factorBreakdown?.laymanPositionalSummary ||
-    `Keepers: ${report.cleanSheetAnalysis.homeCleanSheetRate ?? 25}% vs ${
-      report.cleanSheetAnalysis.awayCleanSheetRate ?? 25
-    }% clean sheets lately\nDefenders: Tackles, duels, and back-line discipline allow roughly ${expA} vs ${expH} goals\nMidfielders: Steady passing and workrate connecting defense to attack\nWingers & Strikers: Wide dribbles and forward finishing match ${expH} vs ${expA} expected goals`;
-
-  return [angleLine, h2hLine, formLine, playersBlock].join('\n');
+  lines.push(`Main risk: ${risk}`);
+  return lines.join('\n');
 }
 
 function formatAmericanOdds(dec: number): string {
