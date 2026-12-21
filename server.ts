@@ -11,7 +11,9 @@ import {
   expandMatchTicketMarkets,
   extractAutoSummary,
   generateMatchAnalysis,
+  matchesCompetitionFilter,
   normalizeTeamKey,
+  parseCompetitionFilter,
   type AccumulatorSlipRequest,
   type AnalyticsIndex,
   type EspnSummaryEnrichment,
@@ -146,6 +148,70 @@ const FEATURED_LEAGUES: Record<string, LeagueConfig> = {
     sofascoreOfficialWidgetUrl: 'https://widgets.sofascore.com/embed/tournament/7/season/76953/standings/UEFA%20Champions%20League?widgetTitle=UEFA%20Champions%20League&showCompetitionLogo=true',
   },
 };
+
+// Broader pool of live ESPN soccer leagues (lower divisions, cups, secondary leagues, international fixtures)
+const EXPANDED_LEAGUE_SLUGS: string[] = [
+  // Lower divisions
+  'eng.2',
+  'eng.3',
+  'eng.4',
+  'eng.5',
+  'esp.2',
+  'ger.2',
+  'ita.2',
+  'fra.2',
+  'sco.2',
+  // Domestic cups & super cups
+  'eng.fa',
+  'eng.league_cup',
+  'eng.trophy',
+  'esp.copa_del_rey',
+  'ger.dfb_pokal',
+  'ita.coppa_italia',
+  'ita.super_cup',
+  'fra.coupe_de_france',
+  // Secondary European national leagues
+  'ned.1',
+  'por.1',
+  'sco.1',
+  'bel.1',
+  'tur.1',
+  'gre.1',
+  'aut.1',
+  'sui.1',
+  'den.1',
+  'nor.1',
+  'swe.1',
+  'rus.1',
+  // Americas, Asia, Africa & Oceania
+  'usa.1',
+  'mex.1',
+  'bra.1',
+  'arg.1',
+  'col.1',
+  'chi.1',
+  'jpn.1',
+  'ksa.1',
+  'aus.1',
+  'ind.1',
+  'rsa.1',
+  // Women's top flights
+  'eng.w.1',
+  'esp.w.1',
+  'fra.w.1',
+  'mex.w.1',
+  'aus.w.1',
+  // Continental & international fixtures
+  'uefa.europa',
+  'uefa.europa.conf',
+  'uefa.nations',
+  'uefa.wchampions',
+  'conmebol.libertadores',
+  'conmebol.sudamericana',
+  'caf.champions',
+  'afc.champions',
+  'fifa.friendly',
+];
 
 let centralDatabase = {
   matches: [] as NormalizedMatch[],
@@ -717,8 +783,10 @@ function parseEspnMatchOdds(
 // Fetch ESPN Scorepanel for a specific date (YYYY-MM-DD) or default live window, handling pagination if present
 async function fetchEspnScorepanelForDate(dateStr?: string): Promise<{ matches: NormalizedMatch[]; status: number | null; error: string | null; url: string }> {
   const timestamp = new Date().toISOString();
-  const dateParam = dateStr ? `?dates=${dateStr.replace(/-/g, '')}` : '';
-  const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/scorepanel${dateParam}`;
+  const params = new URLSearchParams();
+  if (dateStr) params.set('dates', dateStr.replace(/-/g, ''));
+  params.set('limit', '100');
+  const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/scorepanel?${params.toString()}`;
 
   try {
     const res = await fetchWithTimeout(url, {}, 7000);
@@ -731,11 +799,10 @@ async function fetchEspnScorepanelForDate(dateStr?: string): Promise<{ matches: 
     const pages = [json];
     const pageCount = Number(json?.pageCount || 1);
     if (pageCount > 1) {
-      const extraPages = Math.min(5, pageCount);
+      const extraPages = Math.min(8, pageCount);
       for (let p = 2; p <= extraPages; p++) {
-        const sep = url.includes('?') ? '&' : '?';
         try {
-          const pRes = await fetchWithTimeout(`${url}${sep}page=${p}`, {}, 5000);
+          const pRes = await fetchWithTimeout(`${url}&page=${p}`, {}, 5000);
           if (pRes.ok) pages.push(await pRes.json());
         } catch {
           // ignore secondary page failure
@@ -774,6 +841,51 @@ async function fetchEspnScorepanelForDate(dateStr?: string): Promise<{ matches: 
     console.error(`[DataEngine] GET ${url} -> ERROR: ${msg}`);
     return { matches: [], status: null, error: msg, url };
   }
+}
+
+// Fetch current/upcoming fixtures & odds for an individual ESPN league slug (lower divisions, cups, international)
+async function fetchEspnLeagueScoreboard(slug: string): Promise<NormalizedMatch[]> {
+  const timestamp = new Date().toISOString();
+  const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(slug)}/scoreboard?limit=100`;
+  try {
+    const res = await fetchWithTimeout(url, {}, 4500);
+    if (!res.ok) return [];
+    const json = await res.json();
+    const leagueObj = json?.leagues?.[0];
+    const leagueId = String(leagueObj?.slug || slug);
+    const leagueName = String(leagueObj?.name || leagueObj?.shortName || slug);
+    const leagueLogo = leagueObj?.logos?.[0]?.href || null;
+    const events = Array.isArray(json?.events) ? json.events : [];
+    const parsedMatches: NormalizedMatch[] = [];
+    const seenIds = new Set<string>();
+    for (const ev of events) {
+      const parsed = parseEspnEvent(ev, leagueId, leagueName, leagueLogo, timestamp);
+      if (parsed && !seenIds.has(parsed.id)) {
+        seenIds.add(parsed.id);
+        parsedMatches.push(parsed);
+      }
+    }
+    return parsedMatches;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchExpandedLeaguePool(slugs: string[] = EXPANDED_LEAGUE_SLUGS): Promise<{ matches: NormalizedMatch[]; leaguesWithEvents: number }> {
+  const collected: NormalizedMatch[] = [];
+  let leaguesWithEvents = 0;
+  const BATCH_SIZE = 10;
+  for (let i = 0; i < slugs.length; i += BATCH_SIZE) {
+    const batch = slugs.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(batch.map((slug) => fetchEspnLeagueScoreboard(slug)));
+    for (const list of results) {
+      if (list.length > 0) {
+        leaguesWithEvents += 1;
+        collected.push(...list);
+      }
+    }
+  }
+  return { matches: collected, leaguesWithEvents };
 }
 
 // Parse OpenFootball 2026-27 JSON
@@ -1530,20 +1642,29 @@ function getOrComputeReport(match: NormalizedMatch): FullMatchAnalysisReport {
 }
 
 // Refresh only live / today / tomorrow fixtures quickly (runs periodically every 30s)
+let refreshCycleCounter = 0;
 async function refreshLiveAndTodayMatches() {
+  refreshCycleCounter += 1;
   const lagosToday = getLagosTodayStr();
   const lagosYesterday = addDaysToDateStr(lagosToday, -1);
   const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
 
-  const results = await Promise.all([
-    fetchEspnScorepanelForDate(lagosYesterday),
-    fetchEspnScorepanelForDate(lagosToday),
-    fetchEspnScorepanelForDate(lagosTomorrow),
+  const shouldRefreshExpanded = refreshCycleCounter % 10 === 0;
+  const [results, expandedPool] = await Promise.all([
+    Promise.all([
+      fetchEspnScorepanelForDate(lagosYesterday),
+      fetchEspnScorepanelForDate(lagosToday),
+      fetchEspnScorepanelForDate(lagosTomorrow),
+    ]),
+    shouldRefreshExpanded ? fetchExpandedLeaguePool() : Promise.resolve(null),
   ]);
 
   const incoming: NormalizedMatch[] = [];
   for (const r of results) {
     incoming.push(...r.matches);
+  }
+  if (expandedPool && expandedPool.matches.length > 0) {
+    incoming.push(...expandedPool.matches);
   }
 
   if (incoming.length > 0) {
@@ -1559,7 +1680,7 @@ async function refreshLiveAndTodayMatches() {
 
 let activeSyncPromise: Promise<void> | null = null;
 
-// Full multi-source data engine sync (yesterday through +6 days + OpenFootball + Standings + Sofascore Check)
+// Full multi-source data engine sync (yesterday through +10 days + expanded leagues + OpenFootball + Standings + Sofascore Check)
 async function executeDataEngine(): Promise<void> {
   if (activeSyncPromise) return activeSyncPromise;
 
@@ -1570,11 +1691,11 @@ async function executeDataEngine(): Promise<void> {
     const nextStandings: Record<string, StandingRow[]> = {};
     const collected: NormalizedMatch[] = [];
 
-    const dayOffsets = [-1, 0, 1, 2, 3, 4, 5, 6];
+    const dayOffsets = [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 
-    // Run all 4 data provider stages concurrently for fast startup
-    const [scorepanelResults, , , sofaCheck] = await Promise.all([
-      // 1. Fetch ESPN Global Scorepanel across rolling 8-day window (-1 to +6 days from Africa/Lagos today)
+    // Run all 5 data provider stages concurrently for fast startup
+    const [scorepanelResults, expandedPoolResult, , , sofaCheck] = await Promise.all([
+      // 1. Fetch ESPN Global Scorepanel across rolling 12-day window (-1 to +10 days from Africa/Lagos today)
       Promise.all(
         dayOffsets.map(async (offset) => {
           const targetDate = addDaysToDateStr(lagosToday, offset);
@@ -1583,6 +1704,9 @@ async function executeDataEngine(): Promise<void> {
           return { offset, targetDate, ...res };
         })
       ),
+
+      // 2. Fetch broader lower divisions, domestic cups, secondary leagues, and international competitions
+      fetchExpandedLeaguePool(),
 
       // 2. Fetch Featured League Standings from ESPN
       Promise.all(
@@ -1654,6 +1778,27 @@ async function executeDataEngine(): Promise<void> {
       // 4. Sofascore official widget availability check
       checkSofascoreWidget('eng.1'),
     ]);
+
+    if (expandedPoolResult.matches.length > 0) {
+      collected.push(...expandedPoolResult.matches);
+      console.log(
+        `[DataEngine] Expanded league pool -> ${expandedPoolResult.matches.length} fixtures across ${expandedPoolResult.leaguesWithEvents} additional competitions`
+      );
+    }
+
+    nextDiagnostics['espn-expanded-leagues'] = {
+      sourceName: 'ESPN Expanded Leagues (Lower Divisions, Cups & International)',
+      sourceUrl: 'https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?limit=100',
+      websiteReachable: true,
+      endpointAccessible: expandedPoolResult.matches.length > 0,
+      httpStatus: expandedPoolResult.matches.length > 0 ? 200 : null,
+      responseFormat: 'JSON',
+      recordsSuccessfullyParsed: expandedPoolResult.matches.length,
+      retrievalTimestamp: timestamp,
+      exactErrorMessage:
+        expandedPoolResult.matches.length > 0 ? null : 'No additional league fixtures returned.',
+      statusClassification: expandedPoolResult.matches.length > 0 ? 'SUCCESS' : 'ZERO RECORDS',
+    };
 
     for (const sr of scorepanelResults) {
       collected.push(...sr.matches);
@@ -1866,8 +2011,9 @@ app.get('/api/matches', async (req, res) => {
     result = result.filter((m) => m.status === 'FINISHED');
   }
 
-  if (typeof competition === 'string' && competition !== 'ALL') {
-    result = result.filter((m) => m.competitionId === competition || m.competition.toLowerCase() === competition.toLowerCase());
+  const compFilter = parseCompetitionFilter(competition, req.query.competitions);
+  if (compFilter) {
+    result = result.filter((m) => matchesCompetitionFilter(m, compFilter));
   }
   if (typeof status === 'string' && status !== 'ALL') {
     result = result.filter((m) => m.status === status);
@@ -2055,15 +2201,15 @@ function getCalibratedMatchesWithOdds(): NormalizedMatch[] {
 app.get('/api/odds/markets', (req, res) => {
   const lagosToday = getLagosTodayStr();
   const scope = req.query.scope === 'today' ? 'today' : 'all';
-  const competition = String(req.query.competition || 'ALL');
+  const compFilter = parseCompetitionFilter(req.query.competition, req.query.competitions);
 
   const allOddsMatches = getCalibratedMatchesWithOdds();
   let filtered = allOddsMatches;
   if (scope === 'today') {
     filtered = filtered.filter((m) => m.date === lagosToday);
   }
-  if (competition !== 'ALL') {
-    filtered = filtered.filter((m) => m.competitionId === competition);
+  if (compFilter) {
+    filtered = filtered.filter((m) => matchesCompetitionFilter(m, compFilter));
   }
 
   const providers = Array.from(new Set(allOddsMatches.map((m) => m.odds?.provider).filter(Boolean)));
@@ -2104,7 +2250,12 @@ app.post('/api/odds/build-slip', (req, res) => {
     const request: AccumulatorSlipRequest = {
       targetOdds: Number(body.targetOdds) || 2.0,
       scheduleScope: body.scheduleScope === 'today' ? 'today' : 'all',
-      competition: typeof body.competition === 'string' ? body.competition : 'ALL',
+      competition: Array.isArray(body.competition)
+        ? body.competition.map(String)
+        : typeof body.competition === 'string'
+        ? body.competition
+        : 'ALL',
+      competitions: Array.isArray(body.competitions) ? body.competitions.map(String) : undefined,
       riskMode: body.riskMode === 'balanced' ? 'balanced' : 'safe',
       reduceRiskMoreSafeLegs: Boolean(body.reduceRiskMoreSafeLegs),
       maxLegs: body.maxLegs ? Number(body.maxLegs) : null,
@@ -2128,7 +2279,7 @@ app.post('/api/odds/swap-leg', (req, res) => {
     const currentSelectionId = String(body.currentSelectionId || '');
     const scheduleScope = body.scheduleScope === 'today' ? 'today' : 'all';
     const riskMode = body.riskMode === 'balanced' ? 'balanced' : 'safe';
-    const competition = typeof body.competition === 'string' ? body.competition : 'ALL';
+    const compFilter = parseCompetitionFilter(body.competition, body.competitions);
     const excludedMatchIds = new Set<string>(
       Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : []
     );
@@ -2148,7 +2299,7 @@ app.post('/api/odds/swap-leg', (req, res) => {
 
     for (const m of calibratedMatches) {
       if (scheduleScope === 'today' && m.date !== lagosToday) continue;
-      if (competition !== 'ALL' && m.competitionId !== competition) continue;
+      if (!matchesCompetitionFilter(m, compFilter)) continue;
       if (excludedMatchIds.has(m.id)) continue;
 
       const sels = (m.odds?.selections || []).filter((s) => !excludedSelectionIds.has(s.id));
@@ -2235,7 +2386,12 @@ app.post('/api/ticket/generate', (req, res) => {
       minSuccessRate: requestedSuccessRate,
       targetSuccessRate: requestedSuccessRate,
       scheduleScope: body.scheduleScope === 'today' ? 'today' : 'all',
-      competition: typeof body.competition === 'string' ? body.competition : 'ALL',
+      competition: Array.isArray(body.competition)
+        ? body.competition.map(String)
+        : typeof body.competition === 'string'
+        ? body.competition
+        : 'ALL',
+      competitions: Array.isArray(body.competitions) ? body.competitions.map(String) : undefined,
       variationSeed: Number(body.variationSeed) || 0,
       excludedMatchIds: Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : [],
       excludedSelectionIds: Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : [],
@@ -2257,7 +2413,7 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     const targetLegOdds = Math.max(1.03, Number(body.currentOdds) || 1.25);
     const minSuccessRate = Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
     const scheduleScope = body.scheduleScope === 'today' ? 'today' : 'all';
-    const competition = typeof body.competition === 'string' ? body.competition : 'ALL';
+    const compFilter = parseCompetitionFilter(body.competition, body.competitions);
     const excludedMatchIds = new Set<string>(
       Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : []
     );
@@ -2271,7 +2427,7 @@ app.post('/api/ticket/swap-leg', (req, res) => {
 
     for (const { match, selections } of expanded) {
       if (scheduleScope === 'today' && match.date !== lagosToday) continue;
-      if (competition !== 'ALL' && match.competitionId !== competition) continue;
+      if (!matchesCompetitionFilter(match, compFilter)) continue;
       if (excludedMatchIds.has(match.id)) continue;
 
       for (const s of selections) {

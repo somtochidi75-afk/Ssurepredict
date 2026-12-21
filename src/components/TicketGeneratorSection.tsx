@@ -9,7 +9,6 @@ import {
   Copy,
   Download,
   FileText,
-  Filter,
   Image,
   Layers,
   Radio,
@@ -41,6 +40,7 @@ import {
   clearAllLocalTickets,
 } from '../utils/ticketStorage';
 import { formatWhyProbabilityLines } from '../utils/formatWhyProbability';
+import CompetitionMultiSelect from './CompetitionMultiSelect';
 
 export type GeneratorMode = 'combined' | 'per-leg';
 
@@ -48,7 +48,7 @@ interface ModeState {
   targetOdds: string;
   rate: number;
   scope: 'today' | 'all';
-  competition: string;
+  competitions: string[];
   stake: string;
   variationSeed: number;
   ticket: any | null;
@@ -80,7 +80,7 @@ function createInitialModeState(mode: GeneratorMode): ModeState {
     targetOdds: mode === 'combined' ? '1.5' : '3',
     rate: 80,
     scope: 'today',
-    competition: 'ALL',
+    competitions: [],
     stake: '1000',
     variationSeed: 0,
     ticket: null,
@@ -91,6 +91,24 @@ function createInitialModeState(mode: GeneratorMode): ModeState {
     copiedId: null,
     expandedWhyLegId: null,
   };
+}
+
+function dedupeTicketLegs(legs: any[]): any[] {
+  if (!Array.isArray(legs)) return [];
+  const seenSelections = new Set<string>();
+  const seenMatches = new Set<string>();
+  const unique: any[] = [];
+  for (const leg of legs) {
+    if (!leg) continue;
+    const selId = leg.selectionId ? String(leg.selectionId) : '';
+    const matchId = leg.matchId ? String(leg.matchId) : '';
+    if (selId && seenSelections.has(selId)) continue;
+    if (matchId && seenMatches.has(matchId)) continue;
+    if (selId) seenSelections.add(selId);
+    if (matchId) seenMatches.add(matchId);
+    unique.push(leg);
+  }
+  return unique;
 }
 
 function recalculateTicketForMode(legs: any[], baseTicket: any, mode: GeneratorMode, targetOddsStr: string, configuredRate: number) {
@@ -158,16 +176,52 @@ export default function TicketGeneratorSection({
 
   const [combinedState, setCombinedState] = useState<ModeState>(() => {
     const cached = loadActiveGeneratorTickets();
+    const ticket = cached.combined || null;
+    const base = createInitialModeState('combined');
+    if (ticket && Array.isArray(ticket.legs)) {
+      const uniqueLegs = dedupeTicketLegs(ticket.legs);
+      return {
+        ...base,
+        ticket:
+          uniqueLegs.length !== ticket.legs.length
+            ? recalculateTicketForMode(
+                uniqueLegs,
+                ticket,
+                'combined',
+                String(ticket.targetOdds ?? base.targetOdds),
+                Number(ticket.targetSuccessRate ?? base.rate)
+              )
+            : ticket,
+      };
+    }
     return {
-      ...createInitialModeState('combined'),
-      ticket: cached.combined || null,
+      ...base,
+      ticket,
     };
   });
   const [perLegState, setPerLegState] = useState<ModeState>(() => {
     const cached = loadActiveGeneratorTickets();
+    const ticket = cached['per-leg'] || null;
+    const base = createInitialModeState('per-leg');
+    if (ticket && Array.isArray(ticket.legs)) {
+      const uniqueLegs = dedupeTicketLegs(ticket.legs);
+      return {
+        ...base,
+        ticket:
+          uniqueLegs.length !== ticket.legs.length
+            ? recalculateTicketForMode(
+                uniqueLegs,
+                ticket,
+                'per-leg',
+                String(ticket.targetOdds ?? base.targetOdds),
+                Number(ticket.targetSuccessRate ?? base.rate)
+              )
+            : ticket,
+      };
+    }
     return {
-      ...createInitialModeState('per-leg'),
-      ticket: cached['per-leg'] || null,
+      ...base,
+      ticket,
     };
   });
 
@@ -254,21 +308,22 @@ export default function TicketGeneratorSection({
         targetOdds?: number | string;
         rate?: number;
         scope?: 'today' | 'all';
-        competition?: string;
+        competitions?: string[];
       }
     ) => {
       const current = mode === 'combined' ? combinedState : perLegState;
       const nextTargetOddsStr = String(overrides?.targetOdds ?? current.targetOdds);
       const nextRate = Math.max(20, Math.min(97, Number(overrides?.rate ?? current.rate) || 75));
       const nextScope = overrides?.scope ?? current.scope;
-      const nextComp = overrides?.competition ?? current.competition;
+      const nextComps = overrides?.competitions ?? current.competitions;
+      const compParam = nextComps.length > 0 ? nextComps.join(',') : 'ALL';
 
       patchState(mode, (prev) => ({
         ...prev,
         ...(overrides?.targetOdds !== undefined ? { targetOdds: String(overrides.targetOdds) } : {}),
         ...(overrides?.rate !== undefined ? { rate: nextRate } : {}),
         ...(overrides?.scope !== undefined ? { scope: nextScope } : {}),
-        ...(overrides?.competition !== undefined ? { competition: nextComp } : {}),
+        ...(overrides?.competitions !== undefined ? { competitions: nextComps } : {}),
         loading: true,
         error: null,
       }));
@@ -284,16 +339,20 @@ export default function TicketGeneratorSection({
             minSuccessRate: nextRate,
             targetSuccessRate: nextRate,
             scheduleScope: nextScope,
-            competition: nextComp,
+            competition: compParam,
+            competitions: nextComps,
             variationSeed: overrideSeed,
             excludedSelectionIds: excludeIds,
           }),
         });
+        const uniqueLegs = Array.isArray(result?.legs) ? dedupeTicketLegs(result.legs) : [];
         patchState(mode, (prev) => ({
           ...prev,
           variationSeed: overrideSeed,
           ticket: {
             ...result,
+            legs: uniqueLegs,
+            legCount: uniqueLegs.length,
             ticketMode: mode,
             modeLabel: mode === 'per-leg' ? 'Each-Leg Success' : 'Estimated Ticket Success',
           },
@@ -330,9 +389,15 @@ export default function TicketGeneratorSection({
 
       patchState(mode, (prev) => ({ ...prev, swappingMatchId: legToSwap.matchId, error: null }));
       try {
-        const otherMatchIds = (current.ticket.legs || [])
-          .filter((l: any) => l.matchId !== legToSwap.matchId)
-          .map((l: any) => l.matchId);
+        // Scoped only to this single swap action: exclude the swapped-out game + other games on this ticket
+        const currentTicketMatchIds = Array.from(
+          new Set(
+            (current.ticket.legs || [])
+              .map((l: any) => String(l.matchId || '').trim())
+              .filter(Boolean)
+              .concat(legToSwap.matchId ? [String(legToSwap.matchId)] : [])
+          )
+        );
 
         const swapFloor =
           mode === 'per-leg'
@@ -351,8 +416,9 @@ export default function TicketGeneratorSection({
             minSuccessRate: swapFloor,
             targetSuccessRate: current.rate,
             scheduleScope: current.scope,
-            competition: current.competition,
-            excludedMatchIds: otherMatchIds,
+            competition: current.competitions.length > 0 ? current.competitions.join(',') : 'ALL',
+            competitions: current.competitions,
+            excludedMatchIds: currentTicketMatchIds,
             excludedSelectionIds: [legToSwap.selectionId],
           }),
         });
@@ -360,8 +426,23 @@ export default function TicketGeneratorSection({
         if (res?.leg) {
           patchState(mode, (prev) => {
             if (!prev.ticket) return { ...prev, swappingMatchId: null };
-            const updatedLegs = (prev.ticket.legs || []).map((l: any) =>
-              l.selectionId === legToSwap.selectionId ? res.leg : l
+            const currentLegs = prev.ticket.legs || [];
+            const alreadyInOtherLeg = currentLegs.some(
+              (l: any) =>
+                l.selectionId !== legToSwap.selectionId &&
+                (l.selectionId === res.leg.selectionId || l.matchId === res.leg.matchId)
+            );
+            if (alreadyInOtherLeg) {
+              return {
+                ...prev,
+                swappingMatchId: null,
+                error: 'No other unique match is available for this swap right now.',
+              };
+            }
+            const updatedLegs = dedupeTicketLegs(
+              currentLegs.map((l: any) =>
+                l.selectionId === legToSwap.selectionId ? res.leg : l
+              )
             );
             return {
               ...prev,
@@ -522,7 +603,7 @@ export default function TicketGeneratorSection({
     };
 
     const handleLoosenComp = () => {
-      handleGenerateForMode(mode, 0, [], { competition: 'ALL' });
+      handleGenerateForMode(mode, 0, [], { competitions: [] });
     };
 
     const isTodayShortage =
@@ -734,24 +815,12 @@ export default function TicketGeneratorSection({
               </div>
             )}
 
-            <div className="flex items-center gap-2 bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2.5">
-              <Filter className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-              <select
-                value={state.competition}
-                onChange={(e) => patchState(mode, (prev) => ({ ...prev, competition: e.target.value }))}
-                aria-label="Competition Filter"
-                className="bg-transparent text-xs text-zinc-200 focus:outline-none w-full"
-              >
-                <option value="ALL" className="bg-zinc-900">
-                  All Leagues &amp; Competitions
-                </option>
-                {allCompetitions.map((c) => (
-                  <option key={c.id} value={c.id} className="bg-zinc-900">
-                    {c.name} ({c.count})
-                  </option>
-                ))}
-              </select>
-            </div>
+            <CompetitionMultiSelect
+              competitions={allCompetitions}
+              selectedIds={state.competitions}
+              onChange={(nextIds) => patchState(mode, (prev) => ({ ...prev, competitions: nextIds }))}
+              accent={isPerLeg ? 'indigo' : 'emerald'}
+            />
           </div>
 
           {/* 4. Generate Ticket Action */}
@@ -939,7 +1008,7 @@ export default function TicketGeneratorSection({
                         Switch to Upcoming Games
                       </button>
                     )}
-                    {state.competition !== 'ALL' && (
+                    {state.competitions.length > 0 && (
                       <button
                         type="button"
                         onClick={handleLoosenComp}
@@ -1060,7 +1129,7 @@ export default function TicketGeneratorSection({
                       const legOutcome = settlement?.legResults?.[legKey];
                       return (
                         <div
-                          key={legKey}
+                          key={`${legKey}-${idx}`}
                           className={`bg-zinc-950 rounded-xl p-4 space-y-3 border ${
                             legOutcome?.status === 'WON'
                               ? 'border-emerald-500/40'

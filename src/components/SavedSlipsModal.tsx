@@ -596,7 +596,7 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
                       const legOutcome = settlement.legResults[legKey];
                       return (
                         <div
-                          key={legKey}
+                          key={`${legKey}-${idx}`}
                           className={`flex items-center justify-between gap-2 text-xs bg-zinc-950/70 px-3.5 py-2.5 rounded-xl border ${
                             legOutcome?.status === 'WON'
                               ? 'border-emerald-500/35'

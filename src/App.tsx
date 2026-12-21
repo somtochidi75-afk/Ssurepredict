@@ -598,10 +598,20 @@ export default function App() {
           }),
         });
         if (res?.leg) {
-          const updatedLegs = (betSlip.legs || []).map((l: any) =>
-            l.selectionId === legToSwap.selectionId ? res.leg : l
-          );
-          setBetSlip(recalculateSlip(updatedLegs));
+          setBetSlip((prev: any) => {
+            if (!prev) return prev;
+            const currentLegs = Array.isArray(prev.legs) ? prev.legs : [];
+            const alreadyPresent = currentLegs.some(
+              (l: any) =>
+                l.selectionId !== legToSwap.selectionId &&
+                (l.selectionId === res.leg.selectionId || l.matchId === res.leg.matchId)
+            );
+            if (alreadyPresent) return prev;
+            const updatedLegs = currentLegs.map((l: any) =>
+              l.selectionId === legToSwap.selectionId ? res.leg : l
+            );
+            return recalculateSlip(updatedLegs);
+          });
         }
       } catch (err: any) {
         setSlipError(err?.message || 'No alternative selection available to swap this leg.');
@@ -2379,11 +2389,11 @@ export default function App() {
                             </button>
                           </div>
                           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-                            {match.odds.selections.map((sel: any) => {
+                            {match.odds.selections.map((sel: any, selIdx: number) => {
                               const inSlip = betSlip?.legs?.some((l: any) => l.selectionId === sel.id);
                               return (
                                 <button
-                                  key={sel.id}
+                                  key={`${sel.id || 'sel'}-${selIdx}`}
                                   onClick={() => handleAddSelectionToSlip(match, sel, false)}
                                   className={`text-left rounded-xl px-2.5 py-2 border transition flex items-center justify-between gap-2 ${
                                     inSlip

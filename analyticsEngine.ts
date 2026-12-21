@@ -2184,10 +2184,60 @@ export function calibrateMatchOddsProbabilities(
   };
 }
 
+export function parseCompetitionFilter(
+  competition?: unknown,
+  competitions?: unknown
+): string[] | null {
+  const tokens: string[] = [];
+  const pushRaw = (val: unknown) => {
+    if (Array.isArray(val)) {
+      for (const item of val) pushRaw(item);
+      return;
+    }
+    if (typeof val === 'string') {
+      for (const part of val.split(',')) {
+        const clean = part.trim();
+        if (clean && clean.toUpperCase() !== 'ALL') {
+          tokens.push(clean);
+        }
+      }
+    }
+  };
+
+  pushRaw(competitions);
+  pushRaw(competition);
+
+  if (tokens.length === 0) return null;
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const t of tokens) {
+    const key = t.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(t);
+    }
+  }
+  return unique.length > 0 ? unique : null;
+}
+
+export function matchesCompetitionFilter(
+  match: { competitionId: string; competition: string },
+  filter: string[] | null
+): boolean {
+  if (!filter || filter.length === 0) return true;
+  const idLower = match.competitionId.toLowerCase();
+  const nameLower = match.competition.toLowerCase();
+  return filter.some((f) => {
+    const fl = f.toLowerCase();
+    return idLower === fl || nameLower === fl;
+  });
+}
+
 export interface AccumulatorSlipRequest {
   targetOdds: number;
   scheduleScope: 'today' | 'all';
-  competition?: string;
+  competition?: string | string[];
+  competitions?: string[];
   riskMode: 'safe' | 'balanced';
   reduceRiskMoreSafeLegs: boolean;
   maxLegs?: number | null;
@@ -2251,14 +2301,14 @@ export function buildTargetOddsSlip(
   const scheduleScope = req.scheduleScope === 'today' ? 'today' : 'all';
   const riskMode = req.riskMode === 'balanced' ? 'balanced' : 'safe';
   const reduceRisk = Boolean(req.reduceRiskMoreSafeLegs);
-  const compFilter = req.competition && req.competition !== 'ALL' ? req.competition : null;
+  const compFilter = parseCompetitionFilter(req.competition, req.competitions);
   const excludedMatches = new Set(req.excludedMatchIds || []);
   const excludedSelections = new Set(req.excludedSelectionIds || []);
 
   const pool = matches.filter((m) => {
     if (m.status !== 'LIVE' && m.status !== 'UPCOMING') return false;
     if (scheduleScope === 'today' && m.date !== lagosToday) return false;
-    if (compFilter && m.competitionId !== compFilter) return false;
+    if (!matchesCompetitionFilter(m, compFilter)) return false;
     if (excludedMatches.has(m.id)) return false;
     return Boolean(m.odds && m.odds.selections && m.odds.selections.length > 0);
   });
@@ -2842,7 +2892,8 @@ export interface GameTicketRequest {
   minSuccessRate: number;
   targetSuccessRate?: number;
   scheduleScope: 'today' | 'all';
-  competition?: string;
+  competition?: string | string[];
+  competitions?: string[];
   variationSeed?: number;
   excludedMatchIds?: string[];
   excludedSelectionIds?: string[];
@@ -2912,7 +2963,7 @@ export function buildGameTicket(
   const targetSuccessRate = clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
   const minSuccessRate = targetSuccessRate;
   const scheduleScope = req.scheduleScope === 'today' ? 'today' : 'all';
-  const compFilter = req.competition && req.competition !== 'ALL' ? req.competition : null;
+  const compFilter = parseCompetitionFilter(req.competition, req.competitions);
   const variationSeed = Math.max(0, Math.floor(Number(req.variationSeed) || 0));
   const excludedMatches = new Set(req.excludedMatchIds || []);
   const excludedSelections = new Set(req.excludedSelectionIds || []);
@@ -2920,14 +2971,14 @@ export function buildGameTicket(
   const pool = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
     if (scheduleScope === 'today' && match.date !== lagosToday) return false;
-    if (compFilter && match.competitionId !== compFilter) return false;
+    if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
     return true;
   });
 
   const allScopePoolCount = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
-    if (compFilter && match.competitionId !== compFilter) return false;
+    if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
     return true;
   }).length;
@@ -3071,7 +3122,7 @@ export function buildGameTicket(
       qualifyingMatchesCount: 0,
       note:
         pool.length === 0
-          ? `No ${scheduleScope === 'today' ? "today's " : ''}fixtures currently have live odds available${compFilter ? ' in this competition' : ''}.`
+          ? `No ${scheduleScope === 'today' ? "today's " : ''}fixtures currently have live odds available${compFilter ? (compFilter.length === 1 ? ' in this competition' : ' in the selected competitions') : ''}.`
           : `No fixtures matched your ${targetSuccessRate}%+ ${modeLabel} filter${scheduleScope === 'today' ? " for today's games" : ''}. Lower the target rate to ${fallbackRate}% or widen your game filter below.`,
       legs: [],
     };
@@ -3131,7 +3182,8 @@ export function buildGameTicket(
     },
   ];
   const completed: BeamState[] = [];
-  const searchPool = candidates.slice(0, 65);
+  const searchPool = candidates.slice(0, 120);
+  const maxPicksPerMatchInBeam = searchPool.length > 70 ? 4 : 6;
 
   for (let step = 0; step < maxLegs; step++) {
     const nextBeam: BeamState[] = [];
@@ -3141,7 +3193,8 @@ export function buildGameTicket(
       if (st.totalOdds >= targetOdds * 1.12 && st.legs.length >= 1) continue;
       for (const cg of searchPool) {
         if (st.usedMatches.has(cg.match.id)) continue;
-        for (const sel of cg.picks) {
+        const picksSlice = cg.picks.slice(0, maxPicksPerMatchInBeam);
+        for (const sel of picksSlice) {
           const newTotal = st.totalOdds * sel.decimalOdds;
           if (st.legs.length > 0 && newTotal > targetOdds * 1.4 && st.totalOdds >= targetOdds * 0.72) {
             continue;

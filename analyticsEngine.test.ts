@@ -5,6 +5,7 @@ import {
   buildGameTicket,
   expandMatchTicketMarkets,
   generateMatchAnalysis,
+  parseCompetitionFilter,
   type EspnSummaryEnrichment,
   type NormalizedMatch,
   type OddsSelection,
@@ -509,5 +510,90 @@ describe('SportyBet market expansion and H2H/form/positional probability calcula
       whyProbability: Array.from({ length: 12 }, (_, idx) => `Line ${idx + 1}: Simple note.`).join('\n'),
     });
     assert.equal(cappedLines.length, 6);
+  });
+});
+
+describe('multi-select competition filter & expanded league pool', () => {
+  it('parses single, empty, ALL, comma-separated, and array competition filters cleanly', () => {
+    assert.equal(parseCompetitionFilter(undefined, undefined), null);
+    assert.equal(parseCompetitionFilter('ALL', undefined), null);
+    assert.equal(parseCompetitionFilter('', []), null);
+    assert.deepEqual(parseCompetitionFilter('eng.1', undefined), ['eng.1']);
+    assert.deepEqual(parseCompetitionFilter('eng.2, esp.copa_del_rey , ALL', undefined), [
+      'eng.2',
+      'esp.copa_del_rey',
+    ]);
+    assert.deepEqual(parseCompetitionFilter(undefined, ['eng.2', 'uefa.europa', 'eng.2']), [
+      'eng.2',
+      'uefa.europa',
+    ]);
+  });
+
+  it('filters buildGameTicket strictly to selected multi-select leagues while drawing from expanded pool when unfiltered', () => {
+    const today = '2026-12-21';
+    const tomorrow = '2026-12-22';
+
+    const makeItem = (id: string, date: string, compId: string, compName: string) => {
+      const m = makeMatch(id, date, compId);
+      m.competition = compName;
+      const sel: OddsSelection = {
+        id: `${id}:DC:1X`,
+        matchId: id,
+        market: 'DOUBLE_CHANCE',
+        marketLabel: 'Double Chance',
+        selectionKey: '1X',
+        selectionLabel: `${m.homeTeam} or Draw (1X)`,
+        shortPick: '1X',
+        line: 0.5,
+        americanOdds: '-400',
+        decimalOdds: 1.25,
+        impliedProb: 82,
+        modelProb: 84,
+        estimatedProb: 83,
+        provider: 'ESPN',
+        isLiveOdds: false,
+      };
+      return { match: m, selections: [sel] };
+    };
+
+    const pool = [
+      makeItem('m1', today, 'eng.1', 'English Premier League'),
+      makeItem('m2', today, 'eng.2', 'English League Championship'),
+      makeItem('m3', today, 'esp.copa_del_rey', 'Spanish Copa del Rey'),
+      makeItem('m4', tomorrow, 'uefa.europa', 'UEFA Europa League'),
+    ];
+
+    // Multi-select array restricted to lower division + cup for today
+    const filtered = buildGameTicket(pool, today, {
+      ticketMode: 'per-leg',
+      targetOdds: 1.5,
+      minSuccessRate: 80,
+      scheduleScope: 'today',
+      competitions: ['eng.2', 'esp.copa_del_rey'],
+    });
+    assert.equal(filtered.legs.length, 2);
+    assert.ok(filtered.legs.every((l) => l.competitionId === 'eng.2' || l.competitionId === 'esp.copa_del_rey'));
+    assert.equal(filtered.canLoosenCompetition, true);
+
+    // Comma-separated query string form works identically
+    const csvFiltered = buildGameTicket(pool, today, {
+      ticketMode: 'per-leg',
+      targetOdds: 1.5,
+      minSuccessRate: 80,
+      scheduleScope: 'today',
+      competition: 'eng.2,esp.copa_del_rey',
+    });
+    assert.equal(csvFiltered.legs.length, 2);
+
+    // All Upcoming Games + All Competitions picks up expanded international fixture too
+    const allPoolTicket = buildGameTicket(pool, today, {
+      ticketMode: 'per-leg',
+      targetOdds: 2.4,
+      minSuccessRate: 80,
+      scheduleScope: 'all',
+      competition: 'ALL',
+    });
+    assert.equal(allPoolTicket.legs.length, 4);
+    assert.ok(allPoolTicket.minLegSuccessPct >= 80);
   });
 });
