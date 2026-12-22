@@ -5,6 +5,7 @@ import {
   buildGameTicket,
   expandMatchTicketMarkets,
   generateMatchAnalysis,
+  normalizeScheduleScope,
   parseCompetitionFilter,
   type EspnSummaryEnrichment,
   type NormalizedMatch,
@@ -595,5 +596,331 @@ describe('multi-select competition filter & expanded league pool', () => {
     });
     assert.equal(allPoolTicket.legs.length, 4);
     assert.ok(allPoolTicket.minLegSuccessPct >= 80);
+  });
+
+  it('normalizes scheduleScope values and restricts tomorrow scope strictly to next calendar day', () => {
+    assert.equal(normalizeScheduleScope('today'), 'today');
+    assert.equal(normalizeScheduleScope('tomorrow'), 'tomorrow');
+    assert.equal(normalizeScheduleScope('TOMORROW'), 'tomorrow');
+    assert.equal(normalizeScheduleScope('upcoming'), 'all');
+    assert.equal(normalizeScheduleScope('all'), 'all');
+    assert.equal(normalizeScheduleScope(undefined), 'all');
+
+    const dayToday = '2026-12-31';
+    const dayTomorrow = '2027-01-01';
+    const dayAfter = '2027-01-02';
+    const pool = [
+      { match: makeMatch('t1', dayToday, 'eng.1'), selections: makeSelections('t1') },
+      { match: makeMatch('tm1', dayTomorrow, 'esp.1'), selections: makeSelections('tm1') },
+      { match: makeMatch('tm2', dayTomorrow, 'ita.1'), selections: makeSelections('tm2') },
+      { match: makeMatch('da1', dayAfter, 'ger.1'), selections: makeSelections('da1') },
+    ];
+
+    const tomorrowTicket = buildGameTicket(pool, dayToday, {
+      ticketMode: 'per-leg',
+      targetOdds: 1.5,
+      minSuccessRate: 80,
+      scheduleScope: 'tomorrow',
+      competition: 'ALL',
+    });
+
+    assert.equal(tomorrowTicket.scheduleScope, 'tomorrow');
+    assert.ok(tomorrowTicket.legs.length >= 1);
+    assert.ok(tomorrowTicket.legs.every((leg) => leg.date === dayTomorrow));
+    assert.equal(tomorrowTicket.availableMatchesCount, 2);
+    assert.equal(tomorrowTicket.canSwitchToAllGames, true);
+
+    const upcomingAliasTicket = buildGameTicket(pool, dayToday, {
+      ticketMode: 'per-leg',
+      targetOdds: 1.5,
+      minSuccessRate: 80,
+      scheduleScope: 'upcoming',
+      competition: 'ALL',
+    });
+    assert.equal(upcomingAliasTicket.scheduleScope, 'all');
+    assert.equal(upcomingAliasTicket.availableMatchesCount, 4);
+  });
+
+  it('finishes high target odds (25x) across 65 competitions quickly without losing per-leg threshold accuracy', () => {
+    const today = '2026-12-22';
+    const bigPool = Array.from({ length: 130 }, (_, idx) => {
+      const leagueId = `league.${(idx % 65) + 1}`;
+      const match = makeMatch(`big-${idx}`, today, leagueId);
+      const selections: OddsSelection[] = [
+        {
+          id: `big-${idx}:DC:1X`,
+          matchId: match.id,
+          market: 'DOUBLE_CHANCE',
+          marketLabel: 'Double Chance',
+          selectionKey: '1X',
+          selectionLabel: `${match.homeTeam} or Draw`,
+          shortPick: '1X',
+          line: 0.5,
+          americanOdds: '-380',
+          decimalOdds: 1.24 + (idx % 7) * 0.02,
+          impliedProb: 80,
+          modelProb: 83,
+          estimatedProb: 81 + (idx % 10),
+          provider: 'ESPN',
+          isLiveOdds: false,
+        },
+        {
+          id: `big-${idx}:OU:O1.5`,
+          matchId: match.id,
+          market: 'OVER_UNDER',
+          marketLabel: 'Over/Under',
+          selectionKey: 'OVER_1.5',
+          selectionLabel: 'Over 1.5 Goals',
+          shortPick: 'Over 1.5',
+          line: 1.5,
+          americanOdds: '-330',
+          decimalOdds: 1.3 + (idx % 5) * 0.02,
+          impliedProb: 78,
+          modelProb: 82,
+          estimatedProb: 80 + (idx % 8),
+          provider: 'ESPN',
+          isLiveOdds: false,
+        },
+        {
+          id: `big-${idx}:DNB:H`,
+          matchId: match.id,
+          market: 'DRAW_NO_BET',
+          marketLabel: 'Draw No Bet',
+          selectionKey: 'HOME',
+          selectionLabel: `${match.homeTeam} DNB`,
+          shortPick: 'DNB 1',
+          line: 0,
+          americanOdds: '-260',
+          decimalOdds: 1.38 + (idx % 4) * 0.02,
+          impliedProb: 76,
+          modelProb: 81,
+          estimatedProb: 80 + (idx % 5),
+          provider: 'ESPN',
+          isLiveOdds: false,
+        },
+      ];
+      return { match, selections };
+    });
+
+    const start = Date.now();
+    const ticket = buildGameTicket(bigPool, today, {
+      ticketMode: 'per-leg',
+      targetOdds: 25,
+      minSuccessRate: 80,
+      targetSuccessRate: 80,
+      scheduleScope: 'all',
+      competition: 'ALL',
+    });
+    const elapsedMs = Date.now() - start;
+
+    assert.ok(elapsedMs < 2800, `Expected bounded search under 2800ms, took ${elapsedMs}ms`);
+    assert.ok(ticket.legs.length >= 1);
+    assert.ok(ticket.actualCombinedOdds > 5);
+    assert.ok(ticket.legs.every((l) => l.probabilityPct >= 80));
+  });
+
+  it('adjusts probabilities for confirmed key-player absences and mentions them in Why This Probability', () => {
+    const match: NormalizedMatch = {
+      ...makeMatch('abs-1', '2026-12-22', 'eng.1'),
+      odds: {
+        provider: 'DraftKings',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+        isLive: false,
+        summaryLine: 'HOME -0.5',
+        selections: makeSelections('abs-1'),
+      },
+    };
+    const baseEnrichment: EspnSummaryEnrichment = {
+      matchId: match.id,
+      lastFiveHome: [],
+      lastFiveAway: [],
+      h2hEvents: [],
+      playerLeaders: [],
+      liveStats: null,
+      events: [],
+      playerPerformances: [],
+      fetchedAt: '2026-12-22T00:00:00.000Z',
+    };
+    const withAbsences: EspnSummaryEnrichment = {
+      ...baseEnrichment,
+      keyPlayerAbsences: [
+        {
+          teamSide: 'home',
+          teamName: match.homeTeam,
+          playerName: 'Alex Striker',
+          position: 'Forward',
+          role: 'top_scorer',
+          reason: 'injury',
+          statusText: 'Out (Knee)',
+          source: 'injuries',
+        },
+        {
+          teamSide: 'home',
+          teamName: match.homeTeam,
+          playerName: 'Sam Keeper',
+          position: 'Goalkeeper',
+          role: 'goalkeeper',
+          reason: 'suspension',
+          statusText: 'Suspended (Red Card)',
+          source: 'injuries',
+        },
+      ],
+    };
+
+    const idxNone = buildAnalyticsIndex([match], {}, new Map(), 'abs-none');
+    const idxEmpty = buildAnalyticsIndex(
+      [match],
+      {},
+      new Map([[match.id, { ...baseEnrichment, keyPlayerAbsences: [] }]]),
+      'abs-empty'
+    );
+    const idxAdjusted = buildAnalyticsIndex(
+      [match],
+      {},
+      new Map([[match.id, withAbsences]]),
+      'abs-adj'
+    );
+
+    const baselineNoEnrichment = generateMatchAnalysis(match, idxNone);
+    const baselineEmptyAbsences = generateMatchAnalysis(match, idxEmpty);
+    const adjusted = generateMatchAnalysis(match, idxAdjusted);
+
+    // Empty absences leave the base calculation unchanged
+    assert.equal(baselineEmptyAbsences.probabilities.homeWin, baselineNoEnrichment.probabilities.homeWin);
+    assert.equal(
+      baselineEmptyAbsences.goalsAnalysis.expectedHomeGoals,
+      baselineNoEnrichment.goalsAnalysis.expectedHomeGoals
+    );
+    assert.equal(Boolean(baselineEmptyAbsences.keyPlayerAbsences?.impacted), false);
+
+    // Confirmed top scorer + goalkeeper absences lower home win & expected goals and raise away expected goals
+    assert.equal(adjusted.keyPlayerAbsences?.impacted, true);
+    assert.ok(adjusted.goalsAnalysis.expectedHomeGoals < baselineEmptyAbsences.goalsAnalysis.expectedHomeGoals);
+    assert.ok(adjusted.goalsAnalysis.expectedAwayGoals > baselineEmptyAbsences.goalsAnalysis.expectedAwayGoals);
+    assert.ok(adjusted.probabilities.homeWin < baselineEmptyAbsences.probabilities.homeWin);
+
+    const expanded = expandMatchTicketMarkets(match, adjusted);
+    assert.ok(expanded.length > 0);
+    const sampleLeg = expanded[0];
+    assert.ok(sampleLeg.whyProbability?.includes('Key absence:'));
+    const formattedLines = formatWhyProbabilityLines({
+      homeTeam: match.homeTeam,
+      awayTeam: match.awayTeam,
+      marketLabel: sampleLeg.marketLabel,
+      predictionLabel: sampleLeg.selectionLabel,
+      probabilityPct: sampleLeg.estimatedProb,
+      whyProbability: sampleLeg.whyProbability,
+    });
+    assert.ok(
+      formattedLines.some((line) => line.startsWith('Key absence:') && line.includes('Alex Striker')),
+      `Expected formatted lines to preserve Key absence note, got: ${JSON.stringify(formattedLines)}`
+    );
+  });
+
+  it('builds auto-surest tickets prioritizing highest-probability outcomes without a success-rate threshold', () => {
+    const today = '2026-12-22';
+    const pool = [
+      {
+        match: makeMatch('as-1', today, 'eng.1'),
+        selections: [
+          {
+            id: 'as-1:DC:1X',
+            matchId: 'as-1',
+            market: 'DOUBLE_CHANCE' as const,
+            marketLabel: 'Double Chance',
+            selectionKey: '1X',
+            selectionLabel: 'Home as-1 or Draw',
+            shortPick: '1X',
+            line: 0.5,
+            americanOdds: '-250',
+            decimalOdds: 1.4,
+            impliedProb: 71.4,
+            modelProb: 88,
+            estimatedProb: 88,
+            provider: 'ESPN',
+            isLiveOdds: false,
+          },
+          {
+            id: 'as-1:1X2:HOME',
+            matchId: 'as-1',
+            market: '1X2' as const,
+            marketLabel: '1X2',
+            selectionKey: 'HOME',
+            selectionLabel: 'Home as-1 Win',
+            shortPick: '1',
+            line: null,
+            americanOdds: '+120',
+            decimalOdds: 2.2,
+            impliedProb: 45.5,
+            modelProb: 48,
+            estimatedProb: 48,
+            provider: 'ESPN',
+            isLiveOdds: false,
+          },
+        ],
+      },
+      {
+        match: makeMatch('as-2', today, 'esp.1'),
+        selections: [
+          {
+            id: 'as-2:DC:1X',
+            matchId: 'as-2',
+            market: 'DOUBLE_CHANCE' as const,
+            marketLabel: 'Double Chance',
+            selectionKey: '1X',
+            selectionLabel: 'Home as-2 or Draw',
+            shortPick: '1X',
+            line: 0.5,
+            americanOdds: '-220',
+            decimalOdds: 1.45,
+            impliedProb: 69.0,
+            modelProb: 85,
+            estimatedProb: 85,
+            provider: 'ESPN',
+            isLiveOdds: false,
+          },
+        ],
+      },
+      {
+        match: makeMatch('as-3', today, 'ita.1'),
+        selections: [
+          {
+            id: 'as-3:OU:O1.5',
+            matchId: 'as-3',
+            market: 'OVER_UNDER' as const,
+            marketLabel: 'Over/Under',
+            selectionKey: 'OVER_1.5',
+            selectionLabel: 'Over 1.5 Goals',
+            shortPick: 'Over 1.5',
+            line: 1.5,
+            americanOdds: '-160',
+            decimalOdds: 1.62,
+            impliedProb: 61.7,
+            modelProb: 60,
+            estimatedProb: 60,
+            provider: 'ESPN',
+            isLiveOdds: false,
+          },
+        ],
+      },
+    ];
+
+    const ticket = buildGameTicket(pool, today, {
+      ticketMode: 'auto-surest',
+      targetOdds: 2.0,
+      minSuccessRate: 0,
+      targetSuccessRate: 0,
+      scheduleScope: 'today',
+      competition: 'ALL',
+    });
+
+    assert.equal(ticket.ticketMode, 'auto-surest');
+    assert.equal(ticket.modeLabel, 'Target Odds Only (Auto-Surest)');
+    assert.equal(ticket.targetSuccessRate, 0);
+    assert.equal(ticket.successRateAchieved, true);
+    assert.ok(ticket.legs.length >= 2);
+    // Should prefer the two highest-probability legs (88% @ 1.40 * 85% @ 1.45 = 2.03x) over the single 48% @ 2.20 leg
+    const pickedIds = ticket.legs.map((l) => l.selectionId).sort();
+    assert.deepEqual(pickedIds, ['as-1:DC:1X', 'as-2:DC:1X']);
   });
 });

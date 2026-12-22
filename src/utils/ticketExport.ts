@@ -36,22 +36,32 @@ export interface ExportableTicket {
 function getNormalizedTicketMeta(ticket: ExportableTicket) {
   const legs = Array.isArray(ticket.legs) ? ticket.legs : [];
   const ticketId = ticket.ticketId || `TKT-${Date.now().toString(36).toUpperCase()}`;
-  const ticketMode: 'combined' | 'per-leg' =
-    ticket.ticketMode === 'per-leg' || ticket.ticketMode === 'target-odds' ? 'per-leg' : 'combined';
+  const ticketMode: 'combined' | 'per-leg' | 'auto-surest' =
+    ticket.ticketMode === 'per-leg' || ticket.ticketMode === 'target-odds'
+      ? 'per-leg'
+      : ticket.ticketMode === 'auto-surest'
+        ? 'auto-surest'
+        : 'combined';
   const modeLabel =
     ticket.modeLabel ||
-    (ticketMode === 'per-leg' ? 'Each-Leg Success' : 'Estimated Ticket Success');
+    (ticketMode === 'per-leg'
+      ? 'Each-Leg Success'
+      : ticketMode === 'auto-surest'
+        ? 'Target Odds Only (Auto-Surest)'
+        : 'Estimated Ticket Success');
   const combinedOdds = Number(ticket.actualCombinedOdds ?? ticket.totalOdds ?? 1);
   const targetOdds = Number(ticket.targetOdds ?? combinedOdds);
   const estCombinedSuccess = Number(
     ticket.estimatedTicketSuccessPct ?? ticket.combinedProbability ?? 0
   );
   const targetSuccess =
-    ticket.targetSuccessRate !== undefined
-      ? Number(ticket.targetSuccessRate)
-      : ticket.minSuccessRate !== undefined
-        ? Number(ticket.minSuccessRate)
-        : null;
+    ticketMode === 'auto-surest'
+      ? null
+      : ticket.targetSuccessRate !== undefined
+        ? Number(ticket.targetSuccessRate)
+        : ticket.minSuccessRate !== undefined
+          ? Number(ticket.minSuccessRate)
+          : null;
   const avgLegSuccess =
     ticket.averageLegSuccessPct !== undefined
       ? Number(ticket.averageLegSuccessPct)
@@ -172,14 +182,21 @@ export function buildTicketPdfBytes(ticket: ExportableTicket): Uint8Array {
   drawRect(marginX, y - 58, pageWidth - marginX * 2, 58, '0.95 0.97 0.98');
   const colW = Math.floor((pageWidth - marginX * 2) / 4);
   const targetRateText =
-    meta.targetSuccess !== null
-      ? `${meta.targetSuccess}%${meta.ticketMode === 'per-leg' ? '+' : ''}`
-      : 'Custom';
+    meta.ticketMode === 'auto-surest'
+      ? 'Auto-Surest'
+      : meta.targetSuccess !== null
+        ? `${meta.targetSuccess}%${meta.ticketMode === 'per-leg' ? '+' : ''}`
+        : 'Custom';
   const cards = [
     { label: 'TARGET ODDS', val: `${meta.targetOdds.toFixed(2)}x` },
     { label: 'COMBINED ODDS', val: `${meta.combinedOdds.toFixed(2)}x` },
     {
-      label: meta.ticketMode === 'per-leg' ? 'PER-LEG MIN RATE' : 'TARGET TICKET RATE',
+      label:
+        meta.ticketMode === 'per-leg'
+          ? 'PER-LEG MIN RATE'
+          : meta.ticketMode === 'auto-surest'
+            ? 'SELECTION MODE'
+            : 'TARGET TICKET RATE',
       val: targetRateText,
     },
     { label: 'EST. COMBINED TICKET', val: `${meta.estCombinedSuccess}%` },
@@ -351,15 +368,30 @@ export async function exportTicketAsPng(ticket: ExportableTicket): Promise<PngEx
   ctx.fillRect(0, 0, width, height);
 
   // Top Header Card
-  ctx.fillStyle = meta.ticketMode === 'per-leg' ? '#131836' : '#06281f';
-  ctx.strokeStyle = meta.ticketMode === 'per-leg' ? '#818cf8' : '#10b981';
+  ctx.fillStyle =
+    meta.ticketMode === 'per-leg'
+      ? '#131836'
+      : meta.ticketMode === 'auto-surest'
+        ? '#082734'
+        : '#06281f';
+  ctx.strokeStyle =
+    meta.ticketMode === 'per-leg'
+      ? '#818cf8'
+      : meta.ticketMode === 'auto-surest'
+        ? '#06b6d4'
+        : '#10b981';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.roundRect(padding, 24, width - padding * 2, 74, 14);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = meta.ticketMode === 'per-leg' ? '#a5b4fc' : '#34d399';
+  ctx.fillStyle =
+    meta.ticketMode === 'per-leg'
+      ? '#a5b4fc'
+      : meta.ticketMode === 'auto-surest'
+        ? '#67e8f9'
+        : '#34d399';
   ctx.font = 'bold 18px ui-sans-serif, system-ui, -apple-system, sans-serif';
   ctx.fillText(`GLOBAL FOOTBALL INTELLIGENCE • ${meta.modeLabel.toUpperCase()}`, padding + 20, 54);
 
@@ -379,16 +411,28 @@ export async function exportTicketAsPng(ticket: ExportableTicket): Promise<PngEx
   const cardGap = 12;
   const cardW = (width - padding * 2 - cardGap * 3) / 4;
   const targetRateValue =
-    meta.targetSuccess !== null
-      ? `${meta.targetSuccess}%${meta.ticketMode === 'per-leg' ? '+' : ''}`
-      : 'Custom';
+    meta.ticketMode === 'auto-surest'
+      ? 'Auto-Surest'
+      : meta.targetSuccess !== null
+        ? `${meta.targetSuccess}%${meta.ticketMode === 'per-leg' ? '+' : ''}`
+        : 'Custom';
   const summaryCards = [
     { label: 'TARGET ODDS', value: `${meta.targetOdds.toFixed(2)}x`, color: '#e4e4e7' },
     { label: 'COMBINED ODDS', value: `${meta.combinedOdds.toFixed(2)}x`, color: '#34d399' },
     {
-      label: meta.ticketMode === 'per-leg' ? 'PER-LEG MIN TARGET' : 'TARGET TICKET',
+      label:
+        meta.ticketMode === 'per-leg'
+          ? 'PER-LEG MIN TARGET'
+          : meta.ticketMode === 'auto-surest'
+            ? 'SELECTION MODE'
+            : 'TARGET TICKET',
       value: targetRateValue,
-      color: meta.ticketMode === 'per-leg' ? '#a5b4fc' : '#a1a1aa',
+      color:
+        meta.ticketMode === 'per-leg'
+          ? '#a5b4fc'
+          : meta.ticketMode === 'auto-surest'
+            ? '#67e8f9'
+            : '#a1a1aa',
     },
     { label: 'EST. COMBINED', value: `${meta.estCombinedSuccess}%`, color: '#22d3ee' },
   ];

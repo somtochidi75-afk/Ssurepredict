@@ -101,6 +101,9 @@ interface SofascoreCheck {
 
 type FixtureScope = 'today' | 'live' | 'tomorrow' | 'upcoming' | 'finished' | 'all';
 
+const SERVER_BUSY_MESSAGE =
+  'Server is busy or timed out—please retry with a lower target odds or fewer competitions.';
+
 async function fetchJsonWithRetry<T = any>(
   url: string,
   options?: RequestInit,
@@ -111,29 +114,59 @@ async function fetchJsonWithRetry<T = any>(
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const res = await fetch(url, options);
-      if (res.status >= 502 && res.status <= 504 && attempt < retries) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
-        continue;
+      const isGatewayTimeout = res.status === 502 || res.status === 503 || res.status === 504;
+      if (isGatewayTimeout) {
+        if (attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
+          continue;
+        }
+        throw new Error(SERVER_BUSY_MESSAGE);
       }
-      const rawText = await res.text();
-      let parsed: any = null;
-      try {
-        parsed = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        throw new Error(`Invalid JSON response from ${url} (HTTP ${res.status})`);
-      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const isJsonResponse = contentType.includes('application/json') || contentType.includes('+json');
+
       if (!res.ok) {
-        throw new Error(parsed?.error || `Request failed with HTTP ${res.status}`);
+        if (isJsonResponse) {
+          const parsedErr = await res.json().catch(() => null);
+          const msg = parsedErr?.error || `Request failed with HTTP ${res.status}`;
+          const err = new Error(msg);
+          if (res.status >= 400 && res.status < 500) {
+            throw Object.assign(err, { noRetry: true });
+          }
+          throw err;
+        }
+        throw new Error(
+          res.status >= 500
+            ? SERVER_BUSY_MESSAGE
+            : `Request failed with HTTP ${res.status}`
+        );
       }
-      return parsed as T;
-    } catch (err) {
+
+      if (!isJsonResponse) {
+        if (attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
+          continue;
+        }
+        throw new Error(SERVER_BUSY_MESSAGE);
+      }
+
+      try {
+        return (await res.json()) as T;
+      } catch {
+        throw new Error(SERVER_BUSY_MESSAGE);
+      }
+    } catch (err: any) {
       lastError = err;
+      if (err?.noRetry) {
+        throw err;
+      }
       if (attempt < retries) {
         await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
       }
     }
   }
-  throw lastError instanceof Error ? lastError : new Error('Failed to reach backend service.');
+  throw lastError instanceof Error ? lastError : new Error(SERVER_BUSY_MESSAGE);
 }
 
 export default function App() {
@@ -275,7 +308,7 @@ export default function App() {
   const [oddsMarketsData, setOddsMarketsData] = useState<{
     matches: any[];
     totalAvailable: number;
-    counts: { today: number; live: number; all: number };
+    counts: { today: number; tomorrow: number; live: number; all: number };
     competitions: { id: string; name: string; count: number }[];
     providers: string[];
     timezone: string;
@@ -284,7 +317,7 @@ export default function App() {
   }>({
     matches: [],
     totalAvailable: 0,
-    counts: { today: 0, live: 0, all: 0 },
+    counts: { today: 0, tomorrow: 0, live: 0, all: 0 },
     competitions: [],
     providers: [],
     timezone: 'Africa/Lagos',
@@ -292,7 +325,7 @@ export default function App() {
     lastUpdated: null,
   });
   const [loadingOddsMarkets, setLoadingOddsMarkets] = useState(false);
-  const [oddsScope, setOddsScope] = useState<'today' | 'all'>('today');
+  const [oddsScope, setOddsScope] = useState<'today' | 'tomorrow' | 'all'>('today');
   const [oddsCompFilter, setOddsCompFilter] = useState<string>('ALL');
   const [targetOddsInput, setTargetOddsInput] = useState<string>('3.00');
   const [riskMode, setRiskMode] = useState<'safe' | 'balanced'>('safe');
@@ -479,7 +512,7 @@ export default function App() {
       setOddsMarketsData({
         matches: Array.isArray(data?.matches) ? data.matches : [],
         totalAvailable: Number(data?.totalAvailable || 0),
-        counts: data?.counts || { today: 0, live: 0, all: 0 },
+        counts: data?.counts || { today: 0, tomorrow: 0, live: 0, all: 0 },
         competitions: Array.isArray(data?.competitions) ? data.competitions : [],
         providers: Array.isArray(data?.providers) ? data.providers : [],
         timezone: data?.timezone || 'Africa/Lagos',

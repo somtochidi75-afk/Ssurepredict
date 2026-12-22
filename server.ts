@@ -12,6 +12,7 @@ import {
   extractAutoSummary,
   generateMatchAnalysis,
   matchesCompetitionFilter,
+  normalizeScheduleScope,
   normalizeTeamKey,
   parseCompetitionFilter,
   type AccumulatorSlipRequest,
@@ -20,6 +21,8 @@ import {
   type FullMatchAnalysisReport,
   type GameTicketRequest,
   type H2HMeeting,
+  type KeyPlayerAbsence,
+  type KeyPlayerRole,
   type LiveMatchStatistics,
   type LiveStatRow,
   type MatchEventItem,
@@ -1520,6 +1523,166 @@ function parseEspnSummaryEnrichment(match: NormalizedMatch, json: any): EspnSumm
       (a.goals * 10 + a.assists * 6 + a.shotsOnTarget * 3 + a.saves * 3 + a.shots)
   );
 
+  // 6. Parse confirmed key-player absences (injuries, suspensions, red cards, missing top scorers/leaders)
+  const keyPlayerAbsences: KeyPlayerAbsence[] = [];
+  const seenAbsenceKeys = new Set<string>();
+  const addAbsence = (ab: KeyPlayerAbsence) => {
+    const k = `${ab.teamSide}|${ab.playerName.trim().toLowerCase()}`;
+    if (!ab.playerName || seenAbsenceKeys.has(k)) return;
+    seenAbsenceKeys.add(k);
+    keyPlayerAbsences.push(ab);
+  };
+
+  const leaderNamesBySide = {
+    home: { scorers: new Set<string>(), assists: new Set<string>() },
+    away: { scorers: new Set<string>(), assists: new Set<string>() },
+  };
+  for (const cat of categoryMap.values()) {
+    const catLower = cat.category.toLowerCase();
+    if (catLower.includes('goal')) {
+      if (cat.homeLeader?.name) leaderNamesBySide.home.scorers.add(cat.homeLeader.name.trim().toLowerCase());
+      if (cat.awayLeader?.name) leaderNamesBySide.away.scorers.add(cat.awayLeader.name.trim().toLowerCase());
+    } else if (catLower.includes('assist')) {
+      if (cat.homeLeader?.name) leaderNamesBySide.home.assists.add(cat.homeLeader.name.trim().toLowerCase());
+      if (cat.awayLeader?.name) leaderNamesBySide.away.assists.add(cat.awayLeader.name.trim().toLowerCase());
+    }
+  }
+
+  const inferRoleFromPosAndLeader = (
+    side: 'home' | 'away',
+    playerName: string,
+    posRaw: string | null,
+    isCaptain = false
+  ): KeyPlayerRole => {
+    const pLower = playerName.trim().toLowerCase();
+    if (leaderNamesBySide[side].scorers.has(pLower)) return 'top_scorer';
+    if (isCaptain) return 'captain';
+    if (leaderNamesBySide[side].assists.has(pLower)) return 'midfielder';
+    const pos = (posRaw || '').toUpperCase();
+    if (pos.includes('GK') || pos.includes('GOAL')) return 'goalkeeper';
+    if (pos === 'D' || pos.includes('DEF') || pos.includes('CB') || pos.includes('LB') || pos.includes('RB') || pos.includes('BACK')) return 'defender';
+    if (pos === 'F' || pos.includes('ST') || pos.includes('CF') || pos.includes('FW') || pos.includes('ATT') || pos.includes('WING')) return 'forward';
+    if (pos === 'M' || pos.includes('MID') || pos.includes('CM') || pos.includes('AM') || pos.includes('DM')) return 'midfielder';
+    return 'key_player';
+  };
+
+  try {
+    // Source A: ESPN injuries array when present
+    const injuryTeams = Array.isArray(json?.injuries) ? json.injuries : [];
+    for (const group of injuryTeams) {
+      const gTeamKey = normalizeTeamKey(String(group?.team?.displayName || ''));
+      const side: 'home' | 'away' | null =
+        gTeamKey && gTeamKey === homeKey
+          ? 'home'
+          : gTeamKey && gTeamKey === awayKey
+            ? 'away'
+            : null;
+      if (!side) continue;
+      const list = Array.isArray(group?.injuries) ? group.injuries : [];
+      for (const inj of list) {
+        const statusRaw = String(inj?.status || inj?.type?.description || inj?.type?.name || '').trim();
+        const statusLower = statusRaw.toLowerCase();
+        const isConfirmedOut =
+          statusLower.includes('out') ||
+          statusLower.includes('suspend') ||
+          statusLower.includes('red card') ||
+          statusLower.includes('unavailable') ||
+          statusLower.includes('ruled out') ||
+          statusLower.includes('injur');
+        const isMild =
+          statusLower.includes('probable') ||
+          statusLower.includes('questionable') ||
+          statusLower.includes('day-to-day') ||
+          statusLower.includes('doubtful');
+        if (!isConfirmedOut || isMild) continue;
+
+        const name = String(inj?.athlete?.displayName || inj?.athlete?.shortName || '').trim();
+        if (!name) continue;
+        const pos = inj?.athlete?.position?.abbreviation ? String(inj.athlete.position.abbreviation) : null;
+        const isCaptain = Boolean(inj?.athlete?.captain);
+        const role = inferRoleFromPosAndLeader(side, name, pos, isCaptain);
+        const reason: KeyPlayerAbsence['reason'] =
+          statusLower.includes('suspend') || statusLower.includes('red card')
+            ? 'suspension'
+            : statusLower.includes('injur')
+              ? 'injury'
+              : 'unavailable';
+        addAbsence({
+          teamSide: side,
+          teamName: side === 'home' ? match.homeTeam : match.awayTeam,
+          playerName: name,
+          position: pos,
+          role,
+          reason,
+          statusText: statusRaw || (reason === 'suspension' ? 'Suspended' : 'Out'),
+          source: 'injuries',
+        });
+      }
+    }
+
+    // Source B: When full matchday rosters are published, detect season top scorers/assist leaders missing from the squad
+    for (const rBlock of rosters) {
+      const rTeamKey = normalizeTeamKey(String(rBlock?.team?.displayName || ''));
+      const side: 'home' | 'away' | null =
+        rTeamKey && rTeamKey === homeKey
+          ? 'home'
+          : rTeamKey && rTeamKey === awayKey
+            ? 'away'
+            : null;
+      if (!side) continue;
+      const list = Array.isArray(rBlock?.roster) ? rBlock.roster : [];
+      const startersCount = list.filter((p: any) => p?.starter).length;
+      if (startersCount < 9 || list.length < 11) continue;
+
+      const squadNames = new Set(
+        list
+          .map((p: any) => String(p?.athlete?.displayName || p?.athlete?.shortName || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+      for (const scorerName of leaderNamesBySide[side].scorers) {
+        if (!squadNames.has(scorerName)) {
+          const pretty = categoryMap.values();
+          let display = scorerName;
+          for (const cat of pretty) {
+            const candidate = side === 'home' ? cat.homeLeader : cat.awayLeader;
+            if (candidate?.name && candidate.name.trim().toLowerCase() === scorerName) {
+              display = candidate.name;
+              break;
+            }
+          }
+          addAbsence({
+            teamSide: side,
+            teamName: side === 'home' ? match.homeTeam : match.awayTeam,
+            playerName: display,
+            position: 'FW',
+            role: 'top_scorer',
+            reason: 'not_in_squad',
+            statusText: 'Not in squad',
+            source: 'roster',
+          });
+        }
+      }
+    }
+
+    // Source C: Confirmed red cards during a match count as player suspensions/absences
+    for (const ev of events) {
+      if (ev.type === 'RED_CARD' && (ev.teamSide === 'home' || ev.teamSide === 'away') && ev.player) {
+        addAbsence({
+          teamSide: ev.teamSide,
+          teamName: ev.teamSide === 'home' ? match.homeTeam : match.awayTeam,
+          playerName: ev.player,
+          position: null,
+          role: inferRoleFromPosAndLeader(ev.teamSide, ev.player, null, false),
+          reason: 'suspension',
+          statusText: 'Red Card',
+          source: 'events',
+        });
+      }
+    }
+  } catch {
+    // Gracefully leave absences empty when upstream lineup/injury shapes vary
+  }
+
   return {
     matchId: match.id,
     lastFiveHome,
@@ -1529,6 +1692,7 @@ function parseEspnSummaryEnrichment(match: NormalizedMatch, json: any): EspnSumm
     liveStats,
     events,
     playerPerformances,
+    keyPlayerAbsences,
     fetchedAt: new Date().toISOString(),
   };
 }
@@ -2200,13 +2364,16 @@ function getCalibratedMatchesWithOdds(): NormalizedMatch[] {
 
 app.get('/api/odds/markets', (req, res) => {
   const lagosToday = getLagosTodayStr();
-  const scope = req.query.scope === 'today' ? 'today' : 'all';
+  const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
+  const scope = normalizeScheduleScope(req.query.scope);
   const compFilter = parseCompetitionFilter(req.query.competition, req.query.competitions);
 
   const allOddsMatches = getCalibratedMatchesWithOdds();
   let filtered = allOddsMatches;
   if (scope === 'today') {
     filtered = filtered.filter((m) => m.date === lagosToday);
+  } else if (scope === 'tomorrow') {
+    filtered = filtered.filter((m) => m.date === lagosTomorrow);
   }
   if (compFilter) {
     filtered = filtered.filter((m) => matchesCompetitionFilter(m, compFilter));
@@ -2216,6 +2383,7 @@ app.get('/api/odds/markets', (req, res) => {
   const competitionsMap = new Map<string, { id: string; name: string; count: number }>();
   for (const m of allOddsMatches) {
     if (scope === 'today' && m.date !== lagosToday) continue;
+    if (scope === 'tomorrow' && m.date !== lagosTomorrow) continue;
     const cur = competitionsMap.get(m.competitionId);
     if (cur) cur.count += 1;
     else competitionsMap.set(m.competitionId, { id: m.competitionId, name: m.competition, count: 1 });
@@ -2232,6 +2400,7 @@ app.get('/api/odds/markets', (req, res) => {
     totalAvailable: filtered.length,
     counts: {
       today: allOddsMatches.filter((m) => m.date === lagosToday).length,
+      tomorrow: allOddsMatches.filter((m) => m.date === lagosTomorrow).length,
       live: allOddsMatches.filter((m) => m.status === 'LIVE').length,
       all: allOddsMatches.length,
     },
@@ -2239,6 +2408,7 @@ app.get('/api/odds/markets', (req, res) => {
     providers,
     timezone: DISPLAY_TIMEZONE,
     lagosToday,
+    lagosTomorrow,
     lastUpdated: centralDatabase.lastLiveRefresh || centralDatabase.lastGlobalSync || new Date().toISOString(),
   });
 });
@@ -2249,7 +2419,7 @@ app.post('/api/odds/build-slip', (req, res) => {
     const body = req.body || {};
     const request: AccumulatorSlipRequest = {
       targetOdds: Number(body.targetOdds) || 2.0,
-      scheduleScope: body.scheduleScope === 'today' ? 'today' : 'all',
+      scheduleScope: normalizeScheduleScope(body.scheduleScope),
       competition: Array.isArray(body.competition)
         ? body.competition.map(String)
         : typeof body.competition === 'string'
@@ -2274,10 +2444,11 @@ app.post('/api/odds/build-slip', (req, res) => {
 app.post('/api/odds/swap-leg', (req, res) => {
   try {
     const lagosToday = getLagosTodayStr();
+    const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
     const body = req.body || {};
     const matchId = String(body.matchId || '');
     const currentSelectionId = String(body.currentSelectionId || '');
-    const scheduleScope = body.scheduleScope === 'today' ? 'today' : 'all';
+    const scheduleScope = normalizeScheduleScope(body.scheduleScope);
     const riskMode = body.riskMode === 'balanced' ? 'balanced' : 'safe';
     const compFilter = parseCompetitionFilter(body.competition, body.competitions);
     const excludedMatchIds = new Set<string>(
@@ -2299,6 +2470,7 @@ app.post('/api/odds/swap-leg', (req, res) => {
 
     for (const m of calibratedMatches) {
       if (scheduleScope === 'today' && m.date !== lagosToday) continue;
+      if (scheduleScope === 'tomorrow' && m.date !== lagosTomorrow) continue;
       if (!matchesCompetitionFilter(m, compFilter)) continue;
       if (excludedMatchIds.has(m.id)) continue;
 
@@ -2363,56 +2535,95 @@ app.post('/api/odds/swap-leg', (req, res) => {
 // --- Odds & Game Ticket Generator Endpoints ---
 
 function getExpandedMatchesForTickets(): { match: NormalizedMatch; selections: OddsSelection[] }[] {
-  return centralDatabase.matches
-    .filter((m) => (m.status === 'LIVE' || m.status === 'UPCOMING') && m.odds && m.odds.selections.length > 0)
-    .map((m) => {
+  const results: { match: NormalizedMatch; selections: OddsSelection[] }[] = [];
+  for (const m of centralDatabase.matches) {
+    if ((m.status !== 'LIVE' && m.status !== 'UPCOMING') || !m.odds || !Array.isArray(m.odds.selections) || m.odds.selections.length === 0) {
+      continue;
+    }
+    try {
       const report = getOrComputeReport(m);
-      return {
-        match: m,
-        selections: expandMatchTicketMarkets(m, report),
-      };
-    })
-    .filter((item) => item.selections.length > 0);
+      const selections = expandMatchTicketMarkets(m, report);
+      if (selections.length > 0) {
+        results.push({ match: m, selections });
+      }
+    } catch (err) {
+      console.warn(`[TicketGenerator] Skipping match ${m?.id || 'unknown'} due to expansion error:`, err instanceof Error ? err.message : String(err));
+    }
+  }
+  return results;
 }
 
 app.post('/api/ticket/generate', (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
   try {
     const lagosToday = getLagosTodayStr();
-    const body = req.body || {};
-    const requestedSuccessRate = Number(body.targetSuccessRate ?? body.minSuccessRate) || 70;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const ticketMode =
+      body.ticketMode === 'per-leg'
+        ? 'per-leg'
+        : body.ticketMode === 'auto-surest'
+          ? 'auto-surest'
+          : 'combined';
+    const rawRate = Number(body.targetSuccessRate ?? body.minSuccessRate);
+    const requestedSuccessRate =
+      ticketMode === 'auto-surest'
+        ? 0
+        : Number.isFinite(rawRate)
+          ? Math.max(20, Math.min(97, rawRate))
+          : 70;
+    const rawTargetOdds = Number(body.targetOdds);
+    const safeTargetOdds = Number.isFinite(rawTargetOdds) ? Math.max(1.1, Math.min(5000, rawTargetOdds)) : 2.0;
+
     const ticketReq: GameTicketRequest = {
-      ticketMode: body.ticketMode === 'per-leg' ? 'per-leg' : 'combined',
-      targetOdds: Number(body.targetOdds) || 2.0,
+      ticketMode,
+      targetOdds: safeTargetOdds,
       minSuccessRate: requestedSuccessRate,
       targetSuccessRate: requestedSuccessRate,
-      scheduleScope: body.scheduleScope === 'today' ? 'today' : 'all',
+      scheduleScope: normalizeScheduleScope(body.scheduleScope),
       competition: Array.isArray(body.competition)
         ? body.competition.map(String)
         : typeof body.competition === 'string'
         ? body.competition
         : 'ALL',
       competitions: Array.isArray(body.competitions) ? body.competitions.map(String) : undefined,
-      variationSeed: Number(body.variationSeed) || 0,
+      variationSeed: Number.isFinite(Number(body.variationSeed)) ? Math.max(0, Number(body.variationSeed)) : 0,
       excludedMatchIds: Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : [],
       excludedSelectionIds: Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : [],
     };
     const expanded = getExpandedMatchesForTickets();
     const ticket = buildGameTicket(expanded, lagosToday, ticketReq);
-    res.json(ticket);
+    if (!res.headersSent) {
+      return res.status(200).json(ticket);
+    }
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to generate game ticket.' });
+    console.error('[POST /api/ticket/generate] Error:', err?.stack || err?.message || err);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: 'Server is busy or timed out—please retry with a lower target odds or fewer competitions.',
+      });
+    }
   }
 });
 
 app.post('/api/ticket/swap-leg', (req, res) => {
   try {
     const lagosToday = getLagosTodayStr();
+    const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
     const body = req.body || {};
     const matchId = String(body.matchId || '');
     const currentSelectionId = String(body.currentSelectionId || '');
     const targetLegOdds = Math.max(1.03, Number(body.currentOdds) || 1.25);
-    const minSuccessRate = Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
-    const scheduleScope = body.scheduleScope === 'today' ? 'today' : 'all';
+    const ticketMode =
+      body.ticketMode === 'per-leg'
+        ? 'per-leg'
+        : body.ticketMode === 'auto-surest'
+          ? 'auto-surest'
+          : 'combined';
+    const isAutoSurest = ticketMode === 'auto-surest';
+    const minSuccessRate = isAutoSurest
+      ? 20
+      : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
+    const scheduleScope = normalizeScheduleScope(body.scheduleScope);
     const compFilter = parseCompetitionFilter(body.competition, body.competitions);
     const excludedMatchIds = new Set<string>(
       Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : []
@@ -2427,6 +2638,7 @@ app.post('/api/ticket/swap-leg', (req, res) => {
 
     for (const { match, selections } of expanded) {
       if (scheduleScope === 'today' && match.date !== lagosToday) continue;
+      if (scheduleScope === 'tomorrow' && match.date !== lagosTomorrow) continue;
       if (!matchesCompetitionFilter(match, compFilter)) continue;
       if (excludedMatchIds.has(match.id)) continue;
 
@@ -2435,11 +2647,13 @@ app.post('/api/ticket/swap-leg', (req, res) => {
         if (s.estimatedProb < minSuccessRate) continue;
         const oddsDiff = Math.abs(Math.log(s.decimalOdds) - Math.log(targetLegOdds));
         const sameMatchPenalty = match.id === matchId ? 0.35 : 0;
-        const probBonus = minSuccessRate >= 70 ? -s.estimatedProb * 0.004 : 0;
+        const score = isAutoSurest
+          ? -s.estimatedProb * 0.03 + oddsDiff * 0.35 + sameMatchPenalty
+          : oddsDiff + sameMatchPenalty + (minSuccessRate >= 70 ? -s.estimatedProb * 0.004 : 0);
         candidates.push({
           match,
           sel: s,
-          score: oddsDiff + sameMatchPenalty + probBonus,
+          score,
         });
       }
     }
@@ -2448,7 +2662,9 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     const pick = candidates[0];
     if (!pick) {
       return res.status(404).json({
-        error: 'No alternative qualifying selection is available for this success rate and schedule filter.',
+        error: isAutoSurest
+          ? 'No alternative qualifying selection is available for this schedule filter.'
+          : 'No alternative qualifying selection is available for this success rate and schedule filter.',
       });
     }
 
@@ -2750,6 +2966,16 @@ app.post('/api/admin/verify-otp', (req, res) => {
 // Ensure unknown /api/* routes return JSON 404 rather than Vite HTML
 app.use('/api', (req, res) => {
   res.status(404).json({ error: `API route not found: ${req.originalUrl}` });
+});
+
+// Ensure any unhandled /api/* middleware errors (e.g., malformed JSON body) return valid JSON
+app.use('/api', (err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error('[API Error]', err?.message || err);
+  if (res.headersSent) return;
+  const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+  res.status(status).json({
+    error: status === 400 ? 'Invalid JSON request payload.' : 'Server is busy or timed out—please retry with a lower target odds or fewer competitions.',
+  });
 });
 
 // Explicitly serve Web App Manifest and Service Worker with strict headers so proxies/SPA fallbacks never rewrite them

@@ -14,7 +14,7 @@ const MAX_EXPLANATION_LINES = 6;
 const MAX_LINE_CHARS = 220;
 
 const JARGON_OR_FLUFF_PATTERN =
-  /keepers:|defenders:|midfielders:|wingers|strikers|formation|lineup|poisson\s*xg|bayesian|gk\/def\/mid|form\s*\(|expected goals model|tactical|backline|midfield|attackers|defensive line|possession shape|guaranteed|sure win|lock of the day|free money|banker|can't lose|smash bet/i;
+  /keepers:|defenders:|midfielders:|wingers|strikers|formation|lineup|poisson\s*xg|bayesian|gk\/def\/mid|form\s*\(|expected goals model|tactical|backline|\bmidfield\b|attackers|defensive line|possession shape|guaranteed|sure win|lock of the day|free money|banker|can't lose|smash bet/i;
 
 function truncateLine(line: string, maxChars = MAX_LINE_CHARS): string {
   const clean = line.replace(/\s+/g, ' ').trim();

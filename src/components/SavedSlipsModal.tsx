@@ -208,20 +208,30 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
   };
 
   const handleCopySlip = (t: any) => {
+    const isAutoSurest = t.ticketMode === 'auto-surest' || t.modeLabel === 'Target Odds Only (Auto-Surest)';
     const isPerLeg =
-      t.ticketMode === 'per-leg' ||
-      t.ticketMode === 'target-odds' ||
-      t.modeLabel === 'Each-Leg Success' ||
-      t.modeLabel === 'Target Odds + Per-Leg Success';
-    const modeLabel = t.modeLabel || (isPerLeg ? 'Each-Leg Success' : 'Estimated Ticket Success');
-    const targetRate = t.targetSuccessRate ?? t.minSuccessRate;
+      !isAutoSurest &&
+      (t.ticketMode === 'per-leg' ||
+        t.ticketMode === 'target-odds' ||
+        t.modeLabel === 'Each-Leg Success' ||
+        t.modeLabel === 'Target Odds + Per-Leg Success');
+    const modeLabel =
+      t.modeLabel ||
+      (isAutoSurest
+        ? 'Target Odds Only (Auto-Surest)'
+        : isPerLeg
+          ? 'Each-Leg Success'
+          : 'Estimated Ticket Success');
+    const targetRate = isAutoSurest ? undefined : (t.targetSuccessRate ?? t.minSuccessRate);
     const settlement = evaluateTicketOutcome(t.legs || [], matchSnapshots);
     const lines = [
       `Ticket: ${t.ticketId} [${modeLabel}] • ${settlement.overallIcon} ${settlement.overallLabel}`,
       `Combined Odds: ${Number(t.actualCombinedOdds).toFixed(2)}x`,
       ...(targetRate !== undefined
         ? [isPerLeg ? `Per-Leg Minimum Success Rate: ${targetRate}%+` : `Target Ticket Success Rate: ${targetRate}%`]
-        : []),
+        : isAutoSurest
+          ? ['Selection Mode: Auto-Surest (highest probability outcomes)']
+          : []),
       ...(isPerLeg && t.minLegSuccessPct !== undefined ? [`Lowest Leg Success Rate: ${t.minLegSuccessPct}%`] : []),
       `Estimated Combined Success Rate: ${t.estimatedTicketSuccessPct || 0}%`,
       ...(t.legs || []).map((l: any, i: number) => {
@@ -390,13 +400,21 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
           ) : (
             tickets.map((t) => {
               const id = t.ticketId || t.id;
+              const isAutoSurest = t.ticketMode === 'auto-surest' || t.modeLabel === 'Target Odds Only (Auto-Surest)';
               const isPerLeg =
-                t.ticketMode === 'per-leg' ||
-                t.ticketMode === 'target-odds' ||
-                t.modeLabel === 'Each-Leg Success' ||
-                t.modeLabel === 'Target Odds + Per-Leg Success';
-              const modeLabel = t.modeLabel || (isPerLeg ? 'Each-Leg Success' : 'Estimated Ticket Success');
-              const targetRate = t.targetSuccessRate ?? t.minSuccessRate;
+                !isAutoSurest &&
+                (t.ticketMode === 'per-leg' ||
+                  t.ticketMode === 'target-odds' ||
+                  t.modeLabel === 'Each-Leg Success' ||
+                  t.modeLabel === 'Target Odds + Per-Leg Success');
+              const modeLabel =
+                t.modeLabel ||
+                (isAutoSurest
+                  ? 'Target Odds Only (Auto-Surest)'
+                  : isPerLeg
+                    ? 'Each-Leg Success'
+                    : 'Estimated Ticket Success');
+              const targetRate = isAutoSurest ? undefined : (t.targetSuccessRate ?? t.minSuccessRate);
               const settlement = evaluateTicketOutcome(t.legs || [], matchSnapshots);
               const storageTag: StorageTag = t._storageLocation || (userId ? 'web_only' : 'phone_only');
 
@@ -408,6 +426,8 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
                       ? 'border-emerald-500/45'
                       : settlement.overallStatus === 'LOST'
                       ? 'border-rose-500/40'
+                      : isAutoSurest
+                      ? 'border-cyan-500/35'
                       : isPerLeg
                       ? 'border-indigo-500/35'
                       : 'border-zinc-800'

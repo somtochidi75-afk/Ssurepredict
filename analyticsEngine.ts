@@ -195,6 +195,26 @@ export interface H2HMeeting {
   awayScore: number;
 }
 
+export type KeyPlayerRole =
+  | 'top_scorer'
+  | 'goalkeeper'
+  | 'captain'
+  | 'defender'
+  | 'midfielder'
+  | 'forward'
+  | 'key_player';
+
+export interface KeyPlayerAbsence {
+  teamSide: 'home' | 'away';
+  teamName: string;
+  playerName: string;
+  position: string | null;
+  role: KeyPlayerRole;
+  reason: 'injury' | 'suspension' | 'unavailable' | 'not_in_squad';
+  statusText: string;
+  source: 'injuries' | 'roster' | 'events';
+}
+
 export interface EspnSummaryEnrichment {
   matchId: string;
   lastFiveHome: TeamMatchRecord[];
@@ -204,6 +224,7 @@ export interface EspnSummaryEnrichment {
   liveStats: LiveMatchStatistics | null;
   events: MatchEventItem[];
   playerPerformances: PlayerMatchPerformance[];
+  keyPlayerAbsences?: KeyPlayerAbsence[];
   fetchedAt: string;
 }
 
@@ -385,6 +406,16 @@ export interface FullMatchAnalysisReport {
     positionalSummary: string;
     laymanFormSummary?: string;
     laymanPositionalSummary?: string;
+  };
+  keyPlayerAbsences?: {
+    home: KeyPlayerAbsence[];
+    away: KeyPlayerAbsence[];
+    homeAttackMult: number;
+    homeDefenseMult: number;
+    awayAttackMult: number;
+    awayDefenseMult: number;
+    impacted: boolean;
+    summaryNote: string | null;
   };
 }
 
@@ -1011,6 +1042,97 @@ export function generateMatchAnalysis(
     baseline.awayAvg,
     baseline.homeAvg
   );
+
+  // Factor in confirmed key-player absences (injuries, suspensions, red cards, missing top leaders)
+  const rawAbsences = Array.isArray(enrichment?.keyPlayerAbsences)
+    ? enrichment!.keyPlayerAbsences!
+    : [];
+  const homeAbsences = rawAbsences.filter((a) => a.teamSide === 'home');
+  const awayAbsences = rawAbsences.filter((a) => a.teamSide === 'away');
+
+  const computeAbsenceImpact = (absences: KeyPlayerAbsence[]) => {
+    let attPenalty = 0;
+    let defPenalty = 0;
+    for (const ab of absences) {
+      if (ab.role === 'top_scorer') attPenalty += 0.08;
+      else if (ab.role === 'forward') attPenalty += 0.045;
+      else if (ab.role === 'goalkeeper') defPenalty += 0.095;
+      else if (ab.role === 'defender') defPenalty += 0.045;
+      else if (ab.role === 'midfielder') {
+        attPenalty += 0.035;
+        defPenalty += 0.025;
+      } else if (ab.role === 'captain') {
+        attPenalty += 0.025;
+        defPenalty += 0.025;
+      } else {
+        attPenalty += 0.025;
+        defPenalty += 0.02;
+      }
+    }
+    return {
+      attMult: clamp(round2(1 - Math.min(0.22, attPenalty)), 0.78, 1.0),
+      defMult: clamp(round2(1 + Math.min(0.24, defPenalty)), 1.0, 1.24),
+    };
+  };
+
+  const homeAbsenceImpact = computeAbsenceImpact(homeAbsences);
+  const awayAbsenceImpact = computeAbsenceImpact(awayAbsences);
+  const absencesImpacted =
+    homeAbsences.length > 0 || awayAbsences.length > 0;
+
+  if (absencesImpacted) {
+    homeRates.attMult = clamp(homeRates.attMult * homeAbsenceImpact.attMult, 0.45, 1.85);
+    homeRates.defMult = clamp(homeRates.defMult * homeAbsenceImpact.defMult, 0.55, 2.1);
+    awayRates.attMult = clamp(awayRates.attMult * awayAbsenceImpact.attMult, 0.45, 1.85);
+    awayRates.defMult = clamp(awayRates.defMult * awayAbsenceImpact.defMult, 0.55, 2.1);
+  }
+
+  const formatAbsenceRoleLabel = (role: KeyPlayerRole): string => {
+    if (role === 'top_scorer') return 'top scorer';
+    if (role === 'goalkeeper') return 'starting goalkeeper';
+    if (role === 'captain') return 'captain';
+    if (role === 'defender') return 'key defender';
+    if (role === 'midfielder') return 'key playmaker';
+    if (role === 'forward') return 'key attacker';
+    return 'key player';
+  };
+
+  const formatAbsenceLine = (teamName: string, list: KeyPlayerAbsence[]): string | null => {
+    if (list.length === 0) return null;
+    const priority: Record<KeyPlayerRole, number> = {
+      top_scorer: 0,
+      goalkeeper: 1,
+      captain: 2,
+      forward: 3,
+      defender: 4,
+      midfielder: 5,
+      key_player: 6,
+    };
+    const sorted = [...list].sort((a, b) => priority[a.role] - priority[b.role]);
+    const top = sorted[0];
+    const reasonText =
+      top.reason === 'suspension'
+        ? 'suspended'
+        : top.reason === 'injury'
+          ? 'injured'
+          : top.reason === 'not_in_squad'
+            ? 'missing from the squad'
+            : 'ruled out';
+    const extraCount = sorted.length - 1;
+    const effectText =
+      top.role === 'goalkeeper' || top.role === 'defender'
+        ? 'which raises their chance of conceding'
+        : 'which lowers their scoring and win chance';
+    const namePart = `${formatAbsenceRoleLabel(top.role)} ${top.playerName} (${reasonText})`;
+    const morePart = extraCount > 0 ? ` and ${extraCount} other${extraCount === 1 ? '' : 's'}` : '';
+    return `${teamName} are without ${namePart}${morePart}, ${effectText}.`;
+  };
+
+  const absenceSummaryParts = [
+    formatAbsenceLine(match.homeTeam, homeAbsences),
+    formatAbsenceLine(match.awayTeam, awayAbsences),
+  ].filter(Boolean) as string[];
+  const keyAbsenceSummaryNote = absenceSummaryParts.length > 0 ? absenceSummaryParts.join(' ') : null;
 
   // Head-to-head records from both local archive and ESPN seasonseries
   const dbH2H: H2HMeeting[] = [];
@@ -1849,6 +1971,16 @@ export function generateMatchAnalysis(
         return `${keeperPart}\n${defPart}\n${midPart}\n${attPart}`;
       })(),
     },
+    keyPlayerAbsences: {
+      home: homeAbsences,
+      away: awayAbsences,
+      homeAttackMult: homeAbsenceImpact.attMult,
+      homeDefenseMult: homeAbsenceImpact.defMult,
+      awayAttackMult: awayAbsenceImpact.attMult,
+      awayDefenseMult: awayAbsenceImpact.defMult,
+      impacted: absencesImpacted,
+      summaryNote: keyAbsenceSummaryNote,
+    },
   };
 }
 
@@ -2058,6 +2190,10 @@ function buildWhyProbability(
     );
   }
 
+  if (report.keyPlayerAbsences?.impacted && report.keyPlayerAbsences.summaryNote) {
+    lines.push(`Key absence: ${report.keyPlayerAbsences.summaryNote}`);
+  }
+
   lines.push(`Main risk: ${risk}`);
   return lines.join('\n');
 }
@@ -2233,9 +2369,26 @@ export function matchesCompetitionFilter(
   });
 }
 
+export type ScheduleScope = 'today' | 'tomorrow' | 'all';
+
+export function normalizeScheduleScope(raw?: unknown): ScheduleScope {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (value === 'today') return 'today';
+  if (value === 'tomorrow') return 'tomorrow';
+  if (value === 'upcoming' || value === 'all') return 'all';
+  return 'all';
+}
+
+function getNextCalendarDateStr(dateStr: string): string {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
 export interface AccumulatorSlipRequest {
   targetOdds: number;
-  scheduleScope: 'today' | 'all';
+  scheduleScope: ScheduleScope | 'upcoming';
   competition?: string | string[];
   competitions?: string[];
   riskMode: 'safe' | 'balanced';
@@ -2281,7 +2434,7 @@ export interface AccumulatorSlipResult {
   averageLegProbability: number;
   riskMode: 'safe' | 'balanced';
   riskBadge: 'LOW RISK' | 'MODERATE RISK' | 'HIGH RISK';
-  scheduleScope: 'today' | 'all';
+  scheduleScope: ScheduleScope;
   reduceRiskMoreSafeLegs: boolean;
   legCount: number;
   targetAchieved: boolean;
@@ -2298,7 +2451,8 @@ export function buildTargetOddsSlip(
   req: AccumulatorSlipRequest
 ): AccumulatorSlipResult {
   const targetOdds = clamp(Number(req.targetOdds) || 2.0, 1.05, 5000);
-  const scheduleScope = req.scheduleScope === 'today' ? 'today' : 'all';
+  const scheduleScope = normalizeScheduleScope(req.scheduleScope);
+  const lagosTomorrow = getNextCalendarDateStr(lagosToday);
   const riskMode = req.riskMode === 'balanced' ? 'balanced' : 'safe';
   const reduceRisk = Boolean(req.reduceRiskMoreSafeLegs);
   const compFilter = parseCompetitionFilter(req.competition, req.competitions);
@@ -2308,6 +2462,7 @@ export function buildTargetOddsSlip(
   const pool = matches.filter((m) => {
     if (m.status !== 'LIVE' && m.status !== 'UPCOMING') return false;
     if (scheduleScope === 'today' && m.date !== lagosToday) return false;
+    if (scheduleScope === 'tomorrow' && m.date !== lagosTomorrow) return false;
     if (!matchesCompetitionFilter(m, compFilter)) return false;
     if (excludedMatches.has(m.id)) return false;
     return Boolean(m.odds && m.odds.selections && m.odds.selections.length > 0);
@@ -2385,7 +2540,7 @@ export function buildTargetOddsSlip(
       qualifyingPoolMatches: 0,
       note:
         pool.length === 0
-          ? `No ${scheduleScope === 'today' ? "today's " : ''}fixtures currently have live or pre-match bookmaker odds available.`
+          ? `No ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}fixtures currently have live or pre-match bookmaker odds available.`
           : `Found ${pool.length} fixtures with odds, but none met the ${riskMode === 'safe' ? '70%–100% Safe' : 'Balanced'} criteria. Try switching to All Available Games or Balanced Risk mode.`,
       legs: [],
       generatedAt: new Date().toISOString(),
@@ -2522,7 +2677,7 @@ export function buildTargetOddsSlip(
   let note: string | null = null;
   if (!targetAchieved) {
     if (finalTotalOdds < targetOdds) {
-      note = `All ${candidates.length} qualifying ${scheduleScope === 'today' ? "today's " : ''}fixtures reached ${finalTotalOdds.toFixed(2)} combined odds under ${riskMode === 'safe' ? '70%–100% Safe' : 'Balanced'} mode. Switch to All Available Games or Balanced Risk to reach higher targets.`;
+      note = `All ${candidates.length} qualifying ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}fixtures reached ${finalTotalOdds.toFixed(2)} combined odds under ${riskMode === 'safe' ? '70%–100% Safe' : 'Balanced'} mode. Switch to All Available Games or Balanced Risk to reach higher targets.`;
     } else {
       note = `Closest available odds match from the live feed is ${finalTotalOdds.toFixed(2)} across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;
     }
@@ -2887,11 +3042,11 @@ export function expandMatchTicketMarkets(
 }
 
 export interface GameTicketRequest {
-  ticketMode?: 'combined' | 'per-leg';
+  ticketMode?: 'combined' | 'per-leg' | 'auto-surest';
   targetOdds: number;
   minSuccessRate: number;
   targetSuccessRate?: number;
-  scheduleScope: 'today' | 'all';
+  scheduleScope: ScheduleScope | 'upcoming';
   competition?: string | string[];
   competitions?: string[];
   variationSeed?: number;
@@ -2928,7 +3083,7 @@ export interface GameTicketLeg {
 
 export interface GameTicketResult {
   ticketId: string;
-  ticketMode: 'combined' | 'per-leg';
+  ticketMode: 'combined' | 'per-leg' | 'auto-surest';
   modeLabel: string;
   generatedAt: string;
   targetOdds: number;
@@ -2938,7 +3093,7 @@ export interface GameTicketResult {
   minLegSuccessPct: number;
   minSuccessRate: number;
   targetSuccessRate: number;
-  scheduleScope: 'today' | 'all';
+  scheduleScope: ScheduleScope;
   legCount: number;
   targetAchieved: boolean;
   successRateAchieved: boolean;
@@ -2957,12 +3112,26 @@ export function buildGameTicket(
   lagosToday: string,
   req: GameTicketRequest
 ): GameTicketResult {
-  const ticketMode = req.ticketMode === 'per-leg' ? 'per-leg' : 'combined';
-  const modeLabel = ticketMode === 'per-leg' ? 'Each-Leg Success' : 'Estimated Ticket Success';
+  const ticketMode: 'combined' | 'per-leg' | 'auto-surest' =
+    req.ticketMode === 'per-leg'
+      ? 'per-leg'
+      : req.ticketMode === 'auto-surest'
+        ? 'auto-surest'
+        : 'combined';
+  const isAutoSurest = ticketMode === 'auto-surest';
+  const modeLabel =
+    ticketMode === 'per-leg'
+      ? 'Each-Leg Success'
+      : isAutoSurest
+        ? 'Target Odds Only (Auto-Surest)'
+        : 'Estimated Ticket Success';
   const targetOdds = clamp(Number(req.targetOdds) || 2.0, 1.1, 5000);
-  const targetSuccessRate = clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
+  const targetSuccessRate = isAutoSurest
+    ? 0
+    : clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
   const minSuccessRate = targetSuccessRate;
-  const scheduleScope = req.scheduleScope === 'today' ? 'today' : 'all';
+  const scheduleScope = normalizeScheduleScope(req.scheduleScope);
+  const lagosTomorrow = getNextCalendarDateStr(lagosToday);
   const compFilter = parseCompetitionFilter(req.competition, req.competitions);
   const variationSeed = Math.max(0, Math.floor(Number(req.variationSeed) || 0));
   const excludedMatches = new Set(req.excludedMatchIds || []);
@@ -2971,6 +3140,7 @@ export function buildGameTicket(
   const pool = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
     if (scheduleScope === 'today' && match.date !== lagosToday) return false;
+    if (scheduleScope === 'tomorrow' && match.date !== lagosTomorrow) return false;
     if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
     return true;
@@ -2986,14 +3156,16 @@ export function buildGameTicket(
   const unfilteredCompPoolCount = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
     if (scheduleScope === 'today' && match.date !== lagosToday) return false;
+    if (scheduleScope === 'tomorrow' && match.date !== lagosTomorrow) return false;
     if (excludedMatches.has(match.id)) return false;
     return true;
   }).length;
 
-  const canSwitchToAllGames = scheduleScope === 'today' && allScopePoolCount > pool.length;
+  const canSwitchToAllGames =
+    (scheduleScope === 'today' || scheduleScope === 'tomorrow') && allScopePoolCount > pool.length;
   const canLoosenCompetition = compFilter !== null && unfilteredCompPoolCount > pool.length;
 
-  const favorSafeMarkets = targetSuccessRate >= 70;
+  const favorSafeMarkets = isAutoSurest || targetSuccessRate >= 70;
   const safeMarketRank = (m: OddsMarketCategory): number => {
     if (m === 'DOUBLE_CHANCE') return 0;
     if (m === 'EARLY_PAYOUT') return 1;
@@ -3022,14 +3194,26 @@ export function buildGameTicket(
       }
     }
 
-    // Strictly enforce s.estimatedProb >= targetSuccessRate for qualifying legs
+    // In auto-surest mode, consider all valid selections ranked from highest probability downward.
+    // In other modes, strictly enforce s.estimatedProb >= targetSuccessRate.
     const filtered = selections.filter(
-      (s) => !excludedSelections.has(s.id) && s.estimatedProb >= targetSuccessRate && s.decimalOdds >= 1.03
+      (s) =>
+        !excludedSelections.has(s.id) &&
+        s.decimalOdds >= 1.03 &&
+        (isAutoSurest ? true : s.estimatedProb >= targetSuccessRate)
     );
 
     if (filtered.length === 0) continue;
 
-    if (ticketMode === 'per-leg') {
+    if (isAutoSurest) {
+      filtered.sort((a, b) => {
+        const probDiff = b.estimatedProb - a.estimatedProb;
+        if (Math.abs(probDiff) > 0.4) return probDiff;
+        const rankDiff = safeMarketRank(a.market) - safeMarketRank(b.market);
+        if (rankDiff !== 0) return rankDiff;
+        return b.decimalOdds - a.decimalOdds;
+      });
+    } else if (ticketMode === 'per-leg') {
       filtered.sort((a, b) => {
         const probDiff = b.estimatedProb - a.estimatedProb;
         if (Math.abs(probDiff) > 2.5) return probDiff;
@@ -3091,11 +3275,23 @@ export function buildGameTicket(
     candidates.splice(0, candidates.length, ...rotated);
   }
 
-  const maxLegs = ticketMode === 'per-leg' ? (targetOdds >= 12 ? 18 : 14) : favorSafeMarkets ? 16 : 6;
+  const maxLegs =
+    ticketMode === 'per-leg'
+      ? targetOdds >= 12
+        ? 18
+        : 14
+      : isAutoSurest
+        ? targetOdds >= 12
+          ? 18
+          : 14
+        : favorSafeMarkets
+          ? 16
+          : 6;
 
   if (candidates.length === 0) {
-    const fallbackRate =
-      maxAvailableLegProbInPool >= 40
+    const fallbackRate = isAutoSurest
+      ? null
+      : maxAvailableLegProbInPool >= 40
         ? Math.max(40, Math.min(targetSuccessRate - 10, Math.floor(maxAvailableLegProbInPool / 5) * 5))
         : Math.max(40, targetSuccessRate - 15);
     return {
@@ -3114,7 +3310,7 @@ export function buildGameTicket(
       legCount: 0,
       targetAchieved: false,
       successRateAchieved: false,
-      suggestedLowerRate: pool.length > 0 && fallbackRate < targetSuccessRate ? fallbackRate : null,
+      suggestedLowerRate: !isAutoSurest && pool.length > 0 && fallbackRate !== null && fallbackRate < targetSuccessRate ? fallbackRate : null,
       canSwitchToAllGames,
       canLoosenCompetition,
       canLowerTargetOdds: false,
@@ -3122,27 +3318,48 @@ export function buildGameTicket(
       qualifyingMatchesCount: 0,
       note:
         pool.length === 0
-          ? `No ${scheduleScope === 'today' ? "today's " : ''}fixtures currently have live odds available${compFilter ? (compFilter.length === 1 ? ' in this competition' : ' in the selected competitions') : ''}.`
-          : `No fixtures matched your ${targetSuccessRate}%+ ${modeLabel} filter${scheduleScope === 'today' ? " for today's games" : ''}. Lower the target rate to ${fallbackRate}% or widen your game filter below.`,
+          ? `No ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}fixtures currently have live odds available${compFilter ? (compFilter.length === 1 ? ' in this competition' : ' in the selected competitions') : ''}.`
+          : isAutoSurest
+            ? `No qualifying selections matched your current filters${scheduleScope === 'today' ? " for today's games" : scheduleScope === 'tomorrow' ? " for tomorrow's games" : ''}. Switch to Upcoming Games or widen your competitions.`
+            : `No fixtures matched your ${targetSuccessRate}%+ ${modeLabel} filter${scheduleScope === 'today' ? " for today's games" : scheduleScope === 'tomorrow' ? " for tomorrow's games" : ''}. Lower the target rate to ${fallbackRate}% or widen your game filter below.`,
       legs: [],
     };
   }
 
   interface BeamState {
-    usedMatches: Set<string>;
     legs: { match: NormalizedMatch; sel: OddsSelection }[];
+    sigKey: string;
     totalOdds: number;
     logOdds: number;
     probProduct: number;
     probSum: number;
+    score: number;
+    remScore: number;
   }
 
-  const scoreState = (st: BeamState): number => {
-    const err = Math.abs(st.logOdds - targetLog);
-    const avgProb = st.legs.length > 0 ? st.probSum / st.legs.length : 0;
-    const combinedPct = st.probProduct * 100;
-    const multiLegBonus = favorSafeMarkets && targetOdds >= 1.6 && st.legs.length === 1 ? 0.35 : 0;
-    const fewLegsPenalty = !favorSafeMarkets && st.legs.length > 4 ? 0.06 * (st.legs.length - 4) : 0;
+  const scoreState = (legs: { match: NormalizedMatch; sel: OddsSelection }[], logOdds: number, probProduct: number, probSum: number): number => {
+    const err = Math.abs(logOdds - targetLog);
+    const avgProb = legs.length > 0 ? probSum / legs.length : 0;
+    const combinedPct = probProduct * 100;
+
+    if (isAutoSurest) {
+      // Maximize overall combined probability while reaching/staying closest to target odds
+      const targetReachedPenalty = logOdds < targetLog - 0.16 ? (targetLog - logOdds) * 1.15 : 0;
+      const overshootPenalty = logOdds > targetLog + 0.18 ? (logOdds - targetLog) * 0.95 : 0;
+      const marketCounts = new Map<string, number>();
+      for (let i = 0; i < legs.length; i++) {
+        const lbl = legs[i].sel.marketLabel;
+        marketCounts.set(lbl, (marketCounts.get(lbl) || 0) + 1);
+      }
+      let repeatPenalty = 0;
+      for (const count of marketCounts.values()) {
+        if (count > 1) repeatPenalty += (count - 1) * 0.015;
+      }
+      return err * 0.85 + targetReachedPenalty + overshootPenalty + repeatPenalty - probProduct * 1.45 - avgProb * 0.006;
+    }
+
+    const multiLegBonus = favorSafeMarkets && targetOdds >= 1.6 && legs.length === 1 ? 0.35 : 0;
+    const fewLegsPenalty = !favorSafeMarkets && legs.length > 4 ? 0.06 * (legs.length - 4) : 0;
     const successDiff = Math.abs(combinedPct - targetSuccessRate) / 100;
     const shortfall = Math.max(0, targetSuccessRate - combinedPct) / 100;
     const successWeight = ticketMode === 'per-leg' ? 0.12 : targetSuccessRate >= 75 ? 1.15 : 0.75;
@@ -3151,8 +3368,9 @@ export function buildGameTicket(
 
     // Encourage SportyBet market variety across ticket legs
     const marketCounts = new Map<string, number>();
-    for (const l of st.legs) {
-      marketCounts.set(l.sel.marketLabel, (marketCounts.get(l.sel.marketLabel) || 0) + 1);
+    for (let i = 0; i < legs.length; i++) {
+      const lbl = legs[i].sel.marketLabel;
+      marketCounts.set(lbl, (marketCounts.get(lbl) || 0) + 1);
     }
     let repeatMarketPenalty = 0;
     for (const count of marketCounts.values()) {
@@ -3173,75 +3391,156 @@ export function buildGameTicket(
 
   let beam: BeamState[] = [
     {
-      usedMatches: new Set<string>(),
       legs: [],
+      sigKey: '',
       totalOdds: 1,
       logOdds: 0,
       probProduct: 1,
       probSum: 0,
+      score: Infinity,
+      remScore: 0,
     },
   ];
-  const completed: BeamState[] = [];
-  const searchPool = candidates.slice(0, 120);
-  const maxPicksPerMatchInBeam = searchPool.length > 70 ? 4 : 6;
+  let best: BeamState | null = null;
 
-  for (let step = 0; step < maxLegs; step++) {
+  // For auto-surest mode, seed best with a fast greedy pick from highest probability downward
+  if (isAutoSurest && candidates.length > 0) {
+    const greedyLegs: { match: NormalizedMatch; sel: OddsSelection }[] = [];
+    let gOdds = 1;
+    let gLog = 0;
+    let gProb = 1;
+    let gProbSum = 0;
+    for (let ci = 0; ci < candidates.length && greedyLegs.length < maxLegs; ci++) {
+      const cg = candidates[ci];
+      const topPick = cg.picks[0];
+      if (!topPick) continue;
+      if (greedyLegs.length > 0 && gOdds >= targetOdds * 0.92 && gOdds * topPick.decimalOdds > targetOdds * 1.25) {
+        continue;
+      }
+      greedyLegs.push({ match: cg.match, sel: topPick });
+      gOdds *= topPick.decimalOdds;
+      gLog += Math.log(topPick.decimalOdds);
+      gProb *= topPick.estimatedProb / 100;
+      gProbSum += topPick.estimatedProb;
+      if (gOdds >= targetOdds) break;
+    }
+    if (greedyLegs.length > 0) {
+      best = {
+        legs: greedyLegs,
+        sigKey: '',
+        totalOdds: gOdds,
+        logOdds: gLog,
+        probProduct: gProb,
+        probSum: gProbSum,
+        score: scoreState(greedyLegs, gLog, gProb, gProbSum),
+        remScore: 0,
+      };
+    }
+  }
+
+  // Bounded search settings so scanning 65+ leagues for high target odds (e.g. 25x+)
+  // finishes quickly with low memory usage on free-tier servers.
+  const searchPool = candidates.slice(0, targetOdds >= 12 ? 90 : 120);
+  const maxPicksPerMatchInBeam = searchPool.length > 60 ? 3 : searchPool.length > 35 ? 4 : 6;
+  const beamWidth = targetOdds >= 12 ? 40 : 60;
+  const MAX_TOTAL_ITERATIONS = 45_000;
+  const MAX_SEARCH_MS = 2500;
+  const searchStartMs = Date.now();
+  let totalIterations = 0;
+  let searchStoppedEarly = false;
+
+  for (let step = 0; step < maxLegs && !searchStoppedEarly; step++) {
+    if (Date.now() - searchStartMs > MAX_SEARCH_MS) break;
     const nextBeam: BeamState[] = [];
     const seen = new Set<string>();
 
-    for (const st of beam) {
+    for (let bi = 0; bi < beam.length && !searchStoppedEarly; bi++) {
+      const st = beam[bi];
       if (st.totalOdds >= targetOdds * 1.12 && st.legs.length >= 1) continue;
-      for (const cg of searchPool) {
-        if (st.usedMatches.has(cg.match.id)) continue;
-        const picksSlice = cg.picks.slice(0, maxPicksPerMatchInBeam);
-        for (const sel of picksSlice) {
+      if ((bi & 7) === 0 && Date.now() - searchStartMs > MAX_SEARCH_MS) {
+        searchStoppedEarly = true;
+        break;
+      }
+
+      for (let ci = 0; ci < searchPool.length && !searchStoppedEarly; ci++) {
+        const cg = searchPool[ci];
+        let matchUsed = false;
+        for (let li = 0; li < st.legs.length; li++) {
+          if (st.legs[li].match.id === cg.match.id) {
+            matchUsed = true;
+            break;
+          }
+        }
+        if (matchUsed) continue;
+
+        const pickLimit = Math.min(cg.picks.length, maxPicksPerMatchInBeam);
+        for (let pi = 0; pi < pickLimit; pi++) {
+          totalIterations += 1;
+          if (totalIterations > MAX_TOTAL_ITERATIONS) {
+            searchStoppedEarly = true;
+            break;
+          }
+
+          const sel = cg.picks[pi];
           const newTotal = st.totalOdds * sel.decimalOdds;
           if (st.legs.length > 0 && newTotal > targetOdds * 1.4 && st.totalOdds >= targetOdds * 0.72) {
             continue;
           }
-          const nextLegs = [...st.legs, { match: cg.match, sel }];
-          const sig = nextLegs
-            .map((l) => l.sel.id)
-            .sort()
-            .join('|');
-          if (seen.has(sig)) continue;
-          seen.add(sig);
 
-          const used = new Set(st.usedMatches);
-          used.add(cg.match.id);
-          const nextState: BeamState = {
-            usedMatches: used,
-            legs: nextLegs,
-            totalOdds: newTotal,
-            logOdds: st.logOdds + Math.log(sel.decimalOdds),
-            probProduct: st.probProduct * (sel.estimatedProb / 100),
-            probSum: st.probSum + sel.estimatedProb,
-          };
-          completed.push(nextState);
-          if (newTotal < targetOdds * 1.12) nextBeam.push(nextState);
+          const nextLegs = [...st.legs, { match: cg.match, sel }];
+          const newLogOdds = st.logOdds + Math.log(sel.decimalOdds);
+          const newProbProduct = st.probProduct * (sel.estimatedProb / 100);
+          const newProbSum = st.probSum + sel.estimatedProb;
+
+          // Score candidate once and keep only the single best ticket seen so far
+          const candidateScore = scoreState(nextLegs, newLogOdds, newProbProduct, newProbSum);
+          if (!best || candidateScore < best.score) {
+            best = {
+              legs: nextLegs,
+              sigKey: '',
+              totalOdds: newTotal,
+              logOdds: newLogOdds,
+              probProduct: newProbProduct,
+              probSum: newProbSum,
+              score: candidateScore,
+              remScore: 0,
+            };
+          }
+
+          if (newTotal < targetOdds * 1.12) {
+            // Build order-independent deduplication signature only for states entering nextBeam
+            const sig = nextLegs
+              .map((l) => l.sel.id)
+              .sort()
+              .join('|');
+            if (seen.has(sig)) continue;
+            seen.add(sig);
+
+            const combinedPct = newProbProduct * 100;
+            const remScore =
+              Math.abs(targetLog - newLogOdds) +
+              (Math.max(0, targetSuccessRate - combinedPct) / 100) * 0.8 -
+              (newProbSum / nextLegs.length) * 0.004;
+
+            nextBeam.push({
+              legs: nextLegs,
+              sigKey: sig,
+              totalOdds: newTotal,
+              logOdds: newLogOdds,
+              probProduct: newProbProduct,
+              probSum: newProbSum,
+              score: candidateScore,
+              remScore,
+            });
+          }
         }
       }
     }
 
     if (nextBeam.length === 0) break;
-    nextBeam.sort((a, b) => {
-      const aCombined = a.probProduct * 100;
-      const bCombined = b.probProduct * 100;
-      const aRem =
-        Math.abs(targetLog - a.logOdds) +
-        (Math.max(0, targetSuccessRate - aCombined) / 100) * 0.8 -
-        (a.probSum / a.legs.length) * 0.004;
-      const bRem =
-        Math.abs(targetLog - b.logOdds) +
-        (Math.max(0, targetSuccessRate - bCombined) / 100) * 0.8 -
-        (b.probSum / b.legs.length) * 0.004;
-      return aRem - bRem;
-    });
-    beam = nextBeam.slice(0, 75);
+    nextBeam.sort((a, b) => a.remScore - b.remScore);
+    beam = nextBeam.slice(0, beamWidth);
   }
-
-  completed.sort((a, b) => scoreState(a) - scoreState(b));
-  const best = completed[0];
 
   if (!best || best.legs.length === 0) {
     const lowerSuggestion = Math.max(40, targetSuccessRate - 15);
@@ -3278,24 +3577,33 @@ export function buildGameTicket(
   const minLegSuccessPct =
     best.legs.length > 0 ? round1(Math.min(...best.legs.map((l) => l.sel.estimatedProb))) : 0;
   const targetAchieved = Math.abs(actualCombinedOdds - targetOdds) / targetOdds <= 0.18;
-  const successRateAchieved =
-    ticketMode === 'per-leg'
+  const successRateAchieved = isAutoSurest
+    ? true
+    : ticketMode === 'per-leg'
       ? minLegSuccessPct >= targetSuccessRate - 0.1
       : estimatedTicketSuccessPct >= targetSuccessRate - 12 ||
         Math.abs(estimatedTicketSuccessPct - targetSuccessRate) <= 12;
 
   let suggestedLowerRate: number | null = null;
-  if (!successRateAchieved) {
-    const aligned = Math.max(40, Math.floor(estimatedTicketSuccessPct / 5) * 5);
-    suggestedLowerRate = aligned < targetSuccessRate ? aligned : Math.max(40, targetSuccessRate - 15);
-  } else if (!targetAchieved && actualCombinedOdds < targetOdds && targetSuccessRate > 50) {
-    suggestedLowerRate = Math.max(50, targetSuccessRate - 15);
+  if (!isAutoSurest) {
+    if (!successRateAchieved) {
+      const aligned = Math.max(40, Math.floor(estimatedTicketSuccessPct / 5) * 5);
+      suggestedLowerRate = aligned < targetSuccessRate ? aligned : Math.max(40, targetSuccessRate - 15);
+    } else if (!targetAchieved && actualCombinedOdds < targetOdds && targetSuccessRate > 50) {
+      suggestedLowerRate = Math.max(50, targetSuccessRate - 15);
+    }
   }
 
-  const canLowerTargetOdds = !successRateAchieved && targetSuccessRate >= 70 && targetOdds > 1.8;
+  const canLowerTargetOdds = !isAutoSurest && !successRateAchieved && targetSuccessRate >= 70 && targetOdds > 1.8;
 
   let note: string | null = null;
-  if (!successRateAchieved && !targetAchieved) {
+  if (isAutoSurest && !targetAchieved) {
+    if (actualCombinedOdds < targetOdds) {
+      note = `Picked the surest available outcomes${scheduleScope === 'today' ? " for today's games" : scheduleScope === 'tomorrow' ? " for tomorrow's games" : ''}, reaching ${actualCombinedOdds.toFixed(2)}x odds (${estimatedTicketSuccessPct}% est. combined). Switch to Upcoming Games or lower target odds to match closely.`;
+    } else {
+      note = `Closest surest ticket to ${targetOdds.toFixed(2)}x is ${actualCombinedOdds.toFixed(2)}x across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;
+    }
+  } else if (!successRateAchieved && !targetAchieved) {
     note = `Qualifying picks reached ${actualCombinedOdds.toFixed(2)}x odds (${estimatedTicketSuccessPct}% est. combined success vs ${targetSuccessRate}% target). Lower the target rate or adjust target odds/scope below.`;
   } else if (!successRateAchieved) {
     note = `Combined odds of ${actualCombinedOdds.toFixed(2)}x across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'} yield ~${estimatedTicketSuccessPct}% estimated combined success vs your ${targetSuccessRate}% target. Lower Target Success Rate or reduce Target Odds to stay closer to ${targetSuccessRate}%.`;
@@ -3304,7 +3612,7 @@ export function buildGameTicket(
       if (best.legs.length < candidates.length) {
         note = `To preserve ${estimatedTicketSuccessPct}% estimated combined success across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}, total odds stopped at ${actualCombinedOdds.toFixed(2)}x instead of ${targetOdds.toFixed(2)}x. Lower the Target Success Rate or Switch to All Upcoming Games to stack more legs.`;
       } else {
-        note = `All ${candidates.length} qualifying ${scheduleScope === 'today' ? "today's " : ''}games at ${targetSuccessRate}%+ combined to ${actualCombinedOdds.toFixed(2)}x odds. Switch to All Upcoming Games or lower the Target Success Rate to reach ${targetOdds.toFixed(2)}x.`;
+        note = `All ${candidates.length} qualifying ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}games at ${targetSuccessRate}%+ combined to ${actualCombinedOdds.toFixed(2)}x odds. Switch to All Upcoming Games or lower the Target Success Rate to reach ${targetOdds.toFixed(2)}x.`;
       }
     } else {
       note = `Closest ticket match from live odds is ${actualCombinedOdds.toFixed(2)}x across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;

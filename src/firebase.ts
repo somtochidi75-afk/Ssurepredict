@@ -69,7 +69,7 @@ try {
   dbInstance = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
       ignoreUndefinedProperties: true,
     },
     firebaseConfig.firestoreDatabaseId
@@ -84,6 +84,7 @@ googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Test connection on boot to catch client offline issues early
 export async function testConnection(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -849,7 +850,12 @@ export async function saveUserTicket(ticket: any, userId: string): Promise<strin
       estimatedTicketSuccessPct: Number(ticket.estimatedTicketSuccessPct) || 0,
       averageLegSuccessPct: Number(ticket.averageLegSuccessPct) || 0,
       minLegSuccessPct: ticket.minLegSuccessPct !== undefined ? Number(ticket.minLegSuccessPct) : null,
-      scheduleScope: ticket.scheduleScope === 'today' ? 'today' : 'all',
+      scheduleScope:
+        ticket.scheduleScope === 'today'
+          ? 'today'
+          : ticket.scheduleScope === 'tomorrow'
+            ? 'tomorrow'
+            : 'all',
       legCount: Number(ticket.legCount) || ticket.legs?.length || 0,
       legs: ticket.legs || [],
       createdAt: ticket.createdAt || new Date().toISOString(),

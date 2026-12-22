@@ -11,7 +11,7 @@ interface CompetitionMultiSelectProps {
   competitions: CompetitionOption[];
   selectedIds: string[];
   onChange: (nextIds: string[]) => void;
-  accent?: 'emerald' | 'indigo';
+  accent?: 'emerald' | 'indigo' | 'cyan';
 }
 
 export default function CompetitionMultiSelect({
@@ -75,16 +75,29 @@ export default function CompetitionMultiSelect({
   };
 
   const accentBorder =
-    accent === 'indigo' ? 'border-indigo-500/50 text-indigo-300' : 'border-emerald-500/50 text-emerald-300';
+    accent === 'indigo'
+      ? 'border-indigo-500/50 text-indigo-300'
+      : accent === 'cyan'
+        ? 'border-cyan-500/50 text-cyan-300'
+        : 'border-emerald-500/50 text-emerald-300';
   const accentBadge =
     accent === 'indigo'
       ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/35'
-      : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35';
-  const accentCheck = accent === 'indigo' ? 'bg-indigo-500 border-indigo-400 text-white' : 'bg-emerald-500 border-emerald-400 text-zinc-950';
+      : accent === 'cyan'
+        ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/35'
+        : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35';
+  const accentCheck =
+    accent === 'indigo'
+      ? 'bg-indigo-500 border-indigo-400 text-white'
+      : accent === 'cyan'
+        ? 'bg-cyan-500 border-cyan-400 text-zinc-950'
+        : 'bg-emerald-500 border-emerald-400 text-zinc-950';
   const accentChip =
     accent === 'indigo'
       ? 'bg-indigo-500/10 border-indigo-500/30 text-indigo-200 hover:bg-indigo-500/20'
-      : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/20';
+      : accent === 'cyan'
+        ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-200 hover:bg-cyan-500/20'
+        : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200 hover:bg-emerald-500/20';
 
   const triggerSummary = isAll
     ? 'All Competitions'
@@ -99,7 +112,9 @@ export default function CompetitionMultiSelect({
           open
             ? accent === 'indigo'
               ? 'border-indigo-500/60'
-              : 'border-emerald-500/60'
+              : accent === 'cyan'
+                ? 'border-cyan-500/60'
+                : 'border-emerald-500/60'
             : 'border-zinc-800 hover:border-zinc-700'
         }`}
       >
