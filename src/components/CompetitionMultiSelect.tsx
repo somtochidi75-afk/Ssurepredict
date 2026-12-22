@@ -1,17 +1,24 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Filter, Search, X } from 'lucide-react';
+import {
+  BASKETBALL_REGION_ORDER,
+  FOOTBALL_REGION_ORDER,
+  getCompetitionRegion,
+} from '../utils/competitionRegions';
 
 export interface CompetitionOption {
   id: string;
   name: string;
   count: number;
+  region?: string;
 }
 
 interface CompetitionMultiSelectProps {
   competitions: CompetitionOption[];
   selectedIds: string[];
   onChange: (nextIds: string[]) => void;
-  accent?: 'emerald' | 'indigo' | 'cyan';
+  accent?: 'emerald' | 'indigo' | 'cyan' | 'amber';
+  sport?: 'football' | 'basketball';
 }
 
 export default function CompetitionMultiSelect({
@@ -19,6 +26,7 @@ export default function CompetitionMultiSelect({
   selectedIds,
   onChange,
   accent = 'emerald',
+  sport = 'football',
 }: CompetitionMultiSelectProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -27,19 +35,50 @@ export default function CompetitionMultiSelect({
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const isAll = selectedIds.length === 0;
 
+  const enrichedCompetitions = useMemo(
+    () =>
+      competitions.map((c) => ({
+        ...c,
+        region: c.region || getCompetitionRegion(c.id, c.name, sport),
+      })),
+    [competitions, sport]
+  );
+
   const competitionNameMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const c of competitions) map.set(c.id, c.name);
+    for (const c of enrichedCompetitions) map.set(c.id, c.name);
     return map;
-  }, [competitions]);
+  }, [enrichedCompetitions]);
 
   const filteredCompetitions = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return competitions;
-    return competitions.filter(
-      (c) => c.name.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)
+    if (!q) return enrichedCompetitions;
+    return enrichedCompetitions.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.id.toLowerCase().includes(q) ||
+        c.region.toLowerCase().includes(q)
     );
-  }, [competitions, search]);
+  }, [enrichedCompetitions, search]);
+
+  const groupedCompetitions = useMemo(() => {
+    const order = sport === 'basketball' ? BASKETBALL_REGION_ORDER : FOOTBALL_REGION_ORDER;
+    const buckets = new Map<string, typeof filteredCompetitions>();
+    for (const c of filteredCompetitions) {
+      const key = c.region || 'Other';
+      const arr = buckets.get(key) || [];
+      arr.push(c);
+      buckets.set(key, arr);
+    }
+    const orderedKeys = [
+      ...order.filter((k) => buckets.has(k)),
+      ...Array.from(buckets.keys()).filter((k) => !order.includes(k as any)),
+    ];
+    return orderedKeys.map((region) => ({
+      region,
+      items: (buckets.get(region) || []).sort((a, b) => b.count - a.count),
+    }));
+  }, [filteredCompetitions, sport]);
 
   useEffect(() => {
     if (!open) return;
@@ -255,42 +294,52 @@ export default function CompetitionMultiSelect({
             )}
           </div>
 
-          {/* Scrollable Checkbox List */}
-          <div className="max-h-60 overflow-y-auto divide-y divide-zinc-900/80">
-            {filteredCompetitions.length === 0 ? (
+          {/* Scrollable Region-Grouped Checkbox List */}
+          <div className="max-h-64 overflow-y-auto">
+            {groupedCompetitions.length === 0 ? (
               <div className="py-6 text-center text-xs text-zinc-500">
                 No competitions match &ldquo;{search}&rdquo;
               </div>
             ) : (
-              filteredCompetitions.map((c) => {
-                const checked = selectedSet.has(c.id);
-                return (
-                  <label
-                    key={c.id}
-                    className={`flex items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer transition ${
-                      checked ? 'bg-zinc-900/90 text-white' : 'text-zinc-300 hover:bg-zinc-900/60'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleCompetition(c.id)}
-                        className="sr-only"
-                      />
-                      <span
-                        className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
-                          checked ? accentCheck : 'border-zinc-600 bg-zinc-950'
-                        }`}
-                      >
-                        {checked && <Check className="w-3 h-3 stroke-[3]" />}
-                      </span>
-                      <span className="truncate">{c.name}</span>
-                    </span>
-                    <span className="text-[10px] font-mono text-zinc-500 shrink-0">{c.count}</span>
-                  </label>
-                );
-              })
+              groupedCompetitions.map(({ region, items }) => (
+                <div key={region}>
+                  <div className="sticky top-0 z-10 flex items-center justify-between px-3 py-1.5 bg-zinc-900/95 border-y border-zinc-800/80 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                    <span>{region}</span>
+                    <span className="font-mono text-zinc-500">{items.length}</span>
+                  </div>
+                  <div className="divide-y divide-zinc-900/80">
+                    {items.map((c) => {
+                      const checked = selectedSet.has(c.id);
+                      return (
+                        <label
+                          key={c.id}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 text-xs cursor-pointer transition ${
+                            checked ? 'bg-zinc-900/90 text-white' : 'text-zinc-300 hover:bg-zinc-900/60'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleCompetition(c.id)}
+                              className="sr-only"
+                            />
+                            <span
+                              className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
+                                checked ? accentCheck : 'border-zinc-600 bg-zinc-950'
+                              }`}
+                            >
+                              {checked && <Check className="w-3 h-3 stroke-[3]" />}
+                            </span>
+                            <span className="truncate">{c.name}</span>
+                          </span>
+                          <span className="text-[10px] font-mono text-zinc-500 shrink-0">{c.count}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
             )}
           </div>
 

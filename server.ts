@@ -48,6 +48,19 @@ import {
   splitFixtureQuery,
   suggestLeagueSlugsForQuery,
 } from './src/utils/fuzzyMatchSearch.ts';
+import { getCompetitionRegion } from './src/utils/competitionRegions.ts';
+import {
+  buildBasketballProjectedScore,
+  buildBasketballTicket,
+  generateBasketballSelections,
+  type BasketballMatch,
+  type BasketballTicketRequest,
+} from './basketballEngine.ts';
+import {
+  enrichEspnBasketballMatchSummary,
+  syncBasketballMatches,
+  type BasketballDatabase,
+} from './basketballData.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -202,14 +215,18 @@ const EXPANDED_LEAGUE_SLUGS: string[] = [
   'usa.1',
   'mex.1',
   'bra.1',
+  'bra.2',
   'arg.1',
   'col.1',
   'chi.1',
   'jpn.1',
   'ksa.1',
+  'chn.1',
   'aus.1',
   'ind.1',
-  'rsa.1',
+  'nga.1', // Nigerian Professional Football League (NPFL)
+  'rsa.1', // South African Premiership (PSL)
+  'rsa.2',
   // Women's top flights
   'eng.w.1',
   'esp.w.1',
@@ -223,8 +240,12 @@ const EXPANDED_LEAGUE_SLUGS: string[] = [
   'uefa.wchampions',
   'conmebol.libertadores',
   'conmebol.sudamericana',
+  'conmebol.recopa',
   'caf.champions',
+  'caf.confed',
+  'caf.nations',
   'afc.champions',
+  'afc.cup',
   'fifa.friendly',
 ];
 
@@ -235,6 +256,37 @@ let centralDatabase = {
   lastGlobalSync: null as string | null,
   lastLiveRefresh: null as string | null,
 };
+
+let basketballDatabase: BasketballDatabase = {
+  matches: [],
+  standingsByLeague: {},
+  lastSync: null,
+  activeProviders: ['ESPN'],
+};
+let activeBasketballSyncPromise: Promise<void> | null = null;
+
+async function refreshBasketballDatabase(): Promise<void> {
+  if (activeBasketballSyncPromise) return activeBasketballSyncPromise;
+  activeBasketballSyncPromise = (async () => {
+    try {
+      const lagosToday = getLagosTodayStr();
+      const { matches, activeProviders } = await syncBasketballMatches(lagosToday);
+      if (matches.length > 0) {
+        basketballDatabase.matches = matches;
+        basketballDatabase.activeProviders = activeProviders;
+        basketballDatabase.lastSync = new Date().toISOString();
+        console.log(
+          `[BasketballEngine] Synced ${matches.length} games via ${activeProviders.join(', ')}`
+        );
+      }
+    } catch (err: any) {
+      console.error('[BasketballEngine] Sync warning:', err?.message || err);
+    } finally {
+      activeBasketballSyncPromise = null;
+    }
+  })();
+  return activeBasketballSyncPromise;
+}
 
 // Track matches that transition LIVE -> FINISHED for a 30-minute auto-clear window
 const LIVE_FINISHED_TTL_MS = 30 * 60 * 1000;
@@ -2055,18 +2107,35 @@ app.use('/api', async (req, _res, next) => {
   next();
 });
 
+// Kick off initial basketball sync in parallel (never blocks HTTP server bind)
+refreshBasketballDatabase().catch(() => {});
+
 // Refresh live and today's matches automatically every 30 seconds
 setInterval(() => {
   pruneExpiredFinishedTracker();
   refreshLiveAndTodayMatches().catch((err) => console.error('[DataEngine] Auto-refresh failed:', err));
 }, 30000);
 
+// Refresh basketball database every 2 minutes
+setInterval(() => {
+  refreshBasketballDatabase().catch(() => {});
+}, 120000);
+
 // --- API Routes ---
 app.get('/api/leagues', (_req, res) => {
-  const countsByLeague = new Map<string, { id: string; name: string; logo: string | null; count: number }>();
+  const countsByLeague = new Map<
+    string,
+    { id: string; name: string; logo: string | null; count: number; region: string }
+  >();
 
   for (const fl of Object.values(FEATURED_LEAGUES)) {
-    countsByLeague.set(fl.id, { id: fl.id, name: fl.name, logo: null, count: 0 });
+    countsByLeague.set(fl.id, {
+      id: fl.id,
+      name: fl.name,
+      logo: null,
+      count: 0,
+      region: getCompetitionRegion(fl.id, fl.name, 'football'),
+    });
   }
 
   for (const m of centralDatabase.matches) {
@@ -2080,6 +2149,7 @@ app.get('/api/leagues', (_req, res) => {
         name: m.competition,
         logo: m.competitionLogo,
         count: 1,
+        region: getCompetitionRegion(m.competitionId, m.competition, 'football'),
       });
     }
   }
@@ -2411,14 +2481,23 @@ app.get('/api/odds/markets', (req, res) => {
   }
 
   const providers = Array.from(new Set(allOddsMatches.map((m) => m.odds?.provider).filter(Boolean)));
-  const competitionsMap = new Map<string, { id: string; name: string; count: number }>();
+  const competitionsMap = new Map<
+    string,
+    { id: string; name: string; count: number; region: string }
+  >();
   const dayCounts: Record<string, number> = {};
   for (const m of allOddsMatches) {
     if (m.date) dayCounts[m.date] = (dayCounts[m.date] || 0) + 1;
     if (targetDate && m.date !== targetDate) continue;
     const cur = competitionsMap.get(m.competitionId);
     if (cur) cur.count += 1;
-    else competitionsMap.set(m.competitionId, { id: m.competitionId, name: m.competition, count: 1 });
+    else
+      competitionsMap.set(m.competitionId, {
+        id: m.competitionId,
+        name: m.competition,
+        count: 1,
+        region: getCompetitionRegion(m.competitionId, m.competition, 'football'),
+      });
   }
   const weekDays = getUpcomingWeekDays(lagosToday, 7).map((d) => ({
     ...d,
@@ -3042,7 +3121,343 @@ app.get('/api/correct-score/predict/:matchId', async (req, res) => {
   await handleCorrectScorePredict(String(req.params?.matchId || ''), req.query.refresh === '1', res);
 });
 
-// Lookup live/finished status, scores, stats, and goal events for ticket legs
+// --- Basketball API Routes (sportapi.ai / AllSportsAPI / live ESPN public feeds) ---
+
+async function ensureBasketballReady(): Promise<void> {
+  if (basketballDatabase.matches.length === 0 && !basketballDatabase.lastSync) {
+    await Promise.race([
+      refreshBasketballDatabase(),
+      new Promise<void>((resolve) => setTimeout(resolve, 6500)),
+    ]);
+  }
+}
+
+app.get('/api/basketball/markets', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    await ensureBasketballReady();
+    const lagosToday = getLagosTodayStr();
+    const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
+    const scope = normalizeScheduleScope(req.query.scope, lagosToday);
+    const targetDate = resolveScheduleScopeTargetDate(scope, lagosToday);
+    const activeMatches = basketballDatabase.matches.filter(
+      (m) => m.status === 'LIVE' || m.status === 'UPCOMING'
+    );
+
+    const competitionsMap = new Map<
+      string,
+      { id: string; name: string; count: number; region: string }
+    >();
+    const dayCounts: Record<string, number> = {};
+    for (const m of activeMatches) {
+      if (m.date) dayCounts[m.date] = (dayCounts[m.date] || 0) + 1;
+      if (targetDate && m.date !== targetDate) continue;
+      const cur = competitionsMap.get(m.competitionId);
+      if (cur) cur.count += 1;
+      else
+        competitionsMap.set(m.competitionId, {
+          id: m.competitionId,
+          name: m.competition,
+          count: 1,
+          region: m.region,
+        });
+    }
+
+    const weekDays = getUpcomingWeekDays(lagosToday, 7).map((d) => ({
+      ...d,
+      count: dayCounts[d.date] || 0,
+    }));
+
+    return res.status(200).json({
+      sport: 'basketball',
+      totalAvailable: targetDate
+        ? activeMatches.filter((m) => m.date === targetDate).length
+        : activeMatches.length,
+      counts: {
+        today: activeMatches.filter((m) => m.date === lagosToday).length,
+        tomorrow: activeMatches.filter((m) => m.date === lagosTomorrow).length,
+        live: activeMatches.filter((m) => m.status === 'LIVE').length,
+        all: activeMatches.length,
+      },
+      dayCounts,
+      weekDays,
+      competitions: Array.from(competitionsMap.values()).sort((a, b) => b.count - a.count),
+      providers: basketballDatabase.activeProviders,
+      timezone: DISPLAY_TIMEZONE,
+      lastUpdated: basketballDatabase.lastSync || new Date().toISOString(),
+    });
+  } catch (err: any) {
+    console.error('[GET /api/basketball/markets] Error:', err?.message || err);
+    return res.status(500).json({ error: 'Basketball schedule is temporarily busy—please retry.' });
+  }
+});
+
+app.post('/api/basketball/ticket/generate', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    await ensureBasketballReady();
+    const lagosToday = getLagosTodayStr();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const ticketMode =
+      body.ticketMode === 'per-leg'
+        ? 'per-leg'
+        : body.ticketMode === 'auto-surest'
+          ? 'auto-surest'
+          : 'combined';
+    const rawRate = Number(body.targetSuccessRate ?? body.minSuccessRate);
+    const requestedRate =
+      ticketMode === 'auto-surest'
+        ? 0
+        : Number.isFinite(rawRate)
+          ? Math.max(20, Math.min(97, rawRate))
+          : 70;
+    const rawOdds = Number(body.targetOdds);
+    const safeOdds = Number.isFinite(rawOdds) ? Math.max(1.1, Math.min(5000, rawOdds)) : 2.0;
+
+    const ticketReq: BasketballTicketRequest = {
+      ticketMode,
+      targetOdds: safeOdds,
+      minSuccessRate: requestedRate,
+      targetSuccessRate: requestedRate,
+      scheduleScope: normalizeScheduleScope(body.scheduleScope, lagosToday),
+      competition: Array.isArray(body.competition)
+        ? body.competition.map(String)
+        : typeof body.competition === 'string'
+          ? body.competition
+          : 'ALL',
+      competitions: Array.isArray(body.competitions) ? body.competitions.map(String) : undefined,
+      variationSeed: Number.isFinite(Number(body.variationSeed)) ? Math.max(0, Number(body.variationSeed)) : 0,
+      excludedMatchIds: Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : [],
+      excludedSelectionIds: Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : [],
+    };
+
+    const poolItems = basketballDatabase.matches
+      .filter((m) => m.status === 'LIVE' || m.status === 'UPCOMING')
+      .map((match) => ({ match, selections: generateBasketballSelections(match) }))
+      .filter((item) => item.selections.length > 0);
+
+    const ticket = buildBasketballTicket(poolItems, lagosToday, ticketReq);
+    return res.status(200).json(ticket);
+  } catch (err: any) {
+    console.error('[POST /api/basketball/ticket/generate] Error:', err?.message || err);
+    return res.status(500).json({
+      error: 'Server is busy or timed out—please retry with a lower target odds or fewer competitions.',
+    });
+  }
+});
+
+app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    await ensureBasketballReady();
+    const lagosToday = getLagosTodayStr();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const matchId = String(body.matchId || '');
+    const currentSelectionId = String(body.currentSelectionId || '');
+    const targetLegOdds = Math.max(1.04, Number(body.currentOdds) || 1.45);
+    const ticketMode =
+      body.ticketMode === 'per-leg'
+        ? 'per-leg'
+        : body.ticketMode === 'auto-surest'
+          ? 'auto-surest'
+          : 'combined';
+    const isAutoSurest = ticketMode === 'auto-surest';
+    const minSuccessRate = isAutoSurest
+      ? 20
+      : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
+    const scheduleScope = normalizeScheduleScope(body.scheduleScope, lagosToday);
+    const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
+    const compFilter = parseCompetitionFilter(body.competition, body.competitions);
+    const excludedMatchIds = new Set<string>(
+      Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : []
+    );
+    const excludedSelectionIds = new Set<string>(
+      Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : []
+    );
+    if (matchId) excludedMatchIds.add(matchId);
+    if (currentSelectionId) excludedSelectionIds.add(currentSelectionId);
+
+    const candidates: { match: BasketballMatch; sel: OddsSelection; score: number }[] = [];
+    for (const match of basketballDatabase.matches) {
+      if (match.status !== 'LIVE' && match.status !== 'UPCOMING') continue;
+      if (targetDate && match.date !== targetDate) continue;
+      if (!matchesCompetitionFilter(match, compFilter)) continue;
+      if (excludedMatchIds.has(match.id)) continue;
+
+      const sels = generateBasketballSelections(match);
+      for (const sel of sels) {
+        if (excludedSelectionIds.has(sel.id)) continue;
+        if (isCombinedOutcomeSelection(sel, match)) continue;
+        if (sel.estimatedProb < minSuccessRate) continue;
+        const oddsDiff = Math.abs(Math.log(sel.decimalOdds) - Math.log(targetLegOdds));
+        const score = isAutoSurest
+          ? -sel.estimatedProb * 0.03 + oddsDiff * 0.35
+          : oddsDiff + (minSuccessRate >= 70 ? -sel.estimatedProb * 0.004 : 0);
+        candidates.push({ match, sel, score });
+      }
+    }
+
+    candidates.sort((a, b) => a.score - b.score);
+    const pick = candidates[0];
+    if (!pick) {
+      return res.status(404).json({
+        error: 'No alternative qualifying basketball game is available for this filter.',
+      });
+    }
+    return res.status(200).json({
+      leg: {
+        selectionId: pick.sel.id,
+        matchId: pick.match.id,
+        competitionId: pick.match.competitionId,
+        competition: pick.match.competition,
+        date: pick.match.date,
+        kickoff: pick.match.kickoff,
+        timezone: pick.match.timezone,
+        homeTeam: pick.match.homeTeam,
+        awayTeam: pick.match.awayTeam,
+        homeLogo: pick.match.homeLogo,
+        awayLogo: pick.match.awayLogo,
+        status: pick.match.status,
+        minute: pick.match.minute,
+        homeScore: pick.match.homeScore,
+        awayScore: pick.match.awayScore,
+        market: pick.sel.market,
+        marketLabel: pick.sel.marketLabel,
+        predictionLabel: pick.sel.selectionLabel,
+        shortPick: pick.sel.shortPick,
+        decimalOdds: pick.sel.decimalOdds,
+        probabilityPct: pick.sel.estimatedProb,
+        provider: pick.sel.provider,
+        isLiveOdds: pick.sel.isLiveOdds,
+        whyProbability: pick.sel.whyProbability,
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to swap basketball leg.' });
+  }
+});
+
+app.get('/api/basketball/search', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    await ensureBasketballReady();
+    const lagosToday = getLagosTodayStr();
+    const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
+    const rawQuery = String(req.query.q || '').trim().slice(0, 120);
+    const scope = normalizeScheduleScope(req.query.scope, lagosToday);
+    const targetDate = resolveScheduleScopeTargetDate(scope, lagosToday);
+    const limit = Math.min(30, Math.max(5, Number(req.query.limit) || 20));
+
+    const searchableAll = basketballDatabase.matches.filter(
+      (m) => m.status === 'LIVE' || m.status === 'UPCOMING' || m.status === 'FINISHED'
+    );
+    const allRanked = rawQuery
+      ? filterAndRankMatches(searchableAll, rawQuery, 40)
+      : filterAndRankMatches(
+          searchableAll.filter((m) => m.status === 'LIVE' || m.status === 'UPCOMING'),
+          '',
+          40
+        );
+    const scopedPool = targetDate ? searchableAll.filter((m) => m.date === targetDate) : searchableAll;
+    const scopedRanked = rawQuery
+      ? filterAndRankMatches(scopedPool, rawQuery, limit)
+      : filterAndRankMatches(
+          scopedPool.filter((m) => m.status === 'LIVE' || m.status === 'UPCOMING'),
+          '',
+          limit
+        );
+
+    const dayCounts: Record<string, number> = {};
+    for (const m of basketballDatabase.matches) {
+      if ((m.status === 'LIVE' || m.status === 'UPCOMING') && m.date) {
+        dayCounts[m.date] = (dayCounts[m.date] || 0) + 1;
+      }
+    }
+    const weekDays = getUpcomingWeekDays(lagosToday, 7).map((d) => ({
+      ...d,
+      count: dayCounts[d.date] || 0,
+    }));
+
+    return res.status(200).json({
+      sport: 'basketball',
+      matches: scopedRanked.map((m) => ({
+        id: m.id,
+        competitionId: m.competitionId,
+        competition: m.competition,
+        competitionLogo: m.competitionLogo,
+        date: m.date,
+        kickoff: m.kickoff,
+        timezone: m.timezone,
+        homeTeam: m.homeTeam,
+        awayTeam: m.awayTeam,
+        homeLogo: m.homeLogo,
+        awayLogo: m.awayLogo,
+        status: m.status,
+        statusDetail: m.statusDetail,
+        minute: m.minute,
+        homeScore: m.homeScore,
+        awayScore: m.awayScore,
+      })),
+      total: scopedRanked.length,
+      allScopeMatchCount: allRanked.length,
+      query: rawQuery,
+      scope,
+      dayCounts,
+      weekDays,
+      counts: {
+        today: basketballDatabase.matches.filter(
+          (m) => m.date === lagosToday && (m.status === 'LIVE' || m.status === 'UPCOMING')
+        ).length,
+        tomorrow: basketballDatabase.matches.filter(
+          (m) => m.date === lagosTomorrow && (m.status === 'LIVE' || m.status === 'UPCOMING')
+        ).length,
+        all: basketballDatabase.matches.filter((m) => m.status === 'LIVE' || m.status === 'UPCOMING').length,
+      },
+      timezone: DISPLAY_TIMEZONE,
+    });
+  } catch (err: any) {
+    console.error('[GET /api/basketball/search] Error:', err?.message || err);
+    return res.status(500).json({
+      error: 'Basketball search is temporarily busy—please retry.',
+      matches: [],
+      total: 0,
+      allScopeMatchCount: 0,
+    });
+  }
+});
+
+async function handleBasketballPredict(matchIdRaw: string, res: express.Response) {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    await ensureBasketballReady();
+    const matchId = String(matchIdRaw || '').trim();
+    const idx = basketballDatabase.matches.findIndex((m) => m.id === matchId);
+    if (idx === -1) {
+      return res.status(404).json({ error: 'Basketball game not found. Please search again.' });
+    }
+    const baseMatch = basketballDatabase.matches[idx];
+    const enriched = await Promise.race([
+      enrichEspnBasketballMatchSummary(baseMatch).catch(() => baseMatch),
+      new Promise<BasketballMatch>((resolve) => setTimeout(() => resolve(baseMatch), 2500)),
+    ]);
+    basketballDatabase.matches[idx] = enriched;
+    const projection = buildBasketballProjectedScore(enriched);
+    return res.status(200).json(projection);
+  } catch (err: any) {
+    console.error('[BasketballPredict] Error:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to generate basketball score projection.' });
+  }
+}
+
+app.post('/api/basketball/predict', async (req, res) => {
+  await handleBasketballPredict(String(req.body?.matchId || ''), res);
+});
+
+app.get('/api/basketball/predict/:matchId', async (req, res) => {
+  await handleBasketballPredict(String(req.params?.matchId || ''), res);
+});
+
+// Lookup live/finished status, scores, stats, and goal events for ticket legs (Football + Basketball)
 app.post('/api/tickets/status', (req, res) => {
   try {
     const rawIds = Array.isArray(req.body?.matchIds) ? req.body.matchIds : [];
@@ -3069,6 +3484,22 @@ app.post('/api/tickets/status', (req, res) => {
             minuteNumber: ev.minuteNumber,
             teamSide: ev.teamSide,
           })),
+        };
+      }
+      for (const bm of basketballDatabase.matches) {
+        if (!requestedIds.has(bm.id)) continue;
+        matches[bm.id] = {
+          id: bm.id,
+          sport: 'basketball',
+          status: bm.status,
+          statusDetail: bm.statusDetail,
+          minute: bm.minute,
+          homeScore: bm.homeScore,
+          awayScore: bm.awayScore,
+          homeTeam: bm.homeTeam,
+          awayTeam: bm.awayTeam,
+          stats: [],
+          events: [],
         };
       }
     }

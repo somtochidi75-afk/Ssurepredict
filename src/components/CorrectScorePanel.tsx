@@ -46,7 +46,8 @@ interface KeyPlayerAbsenceItem {
   source: string;
 }
 
-interface CorrectScorePrediction {
+interface FootballCorrectScorePrediction {
+  sport?: 'football';
   matchId: string;
   homeTeam: string;
   awayTeam: string;
@@ -88,6 +89,58 @@ interface CorrectScorePrediction {
   generatedAt: string;
 }
 
+interface BasketballProjectedScorePrediction {
+  sport: 'basketball';
+  projectionType: 'PROJECTED_FINAL_SCORE';
+  projectionLabel: string;
+  matchId: string;
+  homeTeam: string;
+  awayTeam: string;
+  competitionId: string;
+  competition: string;
+  region: string;
+  date: string;
+  kickoff: string;
+  timezone: string;
+  status: string;
+  minute: string | null;
+  homeScore: number | null;
+  awayScore: number | null;
+  homeLogo: string | null;
+  awayLogo: string | null;
+  projectedHomePoints: number;
+  projectedAwayPoints: number;
+  projectedTotalPoints: number;
+  projectedMargin: number;
+  scoreDisplay: string;
+  winProbabilities: {
+    homeWin: number;
+    awayWin: number;
+  };
+  impliedTotalLine: number;
+  impliedSpreadLine: number;
+  scoringOutlook: string;
+  alternatives: {
+    label: string;
+    range: string;
+    homePoints: number;
+    awayPoints: number;
+    probabilityPct: number;
+    estimatedOdds: number;
+  }[];
+  keyAbsences: {
+    impacted: boolean;
+    summaryNote: string | null;
+    home: KeyPlayerAbsenceItem[];
+    away: KeyPlayerAbsenceItem[];
+  };
+  oddsLabel: string;
+  sourceProvider: string;
+  usedBookmakerOdds: boolean;
+  whyThisProjection: string[];
+  generatedAt: string;
+}
+
 interface WeekDayOption {
   date: string;
   weekdayShort: string;
@@ -100,6 +153,7 @@ interface WeekDayOption {
 }
 
 interface CorrectScorePanelProps {
+  sport?: 'football' | 'basketball';
   counts: { today: number; tomorrow?: number; all: number };
   renderCrest: (logoUrl: string | null, teamName: string, sizeClass?: string) => React.ReactNode;
   fetchJsonWithRetry: <T = any>(url: string, options?: RequestInit) => Promise<T>;
@@ -153,10 +207,15 @@ function buildFallbackWeekDays(countsMap: Record<string, number>): WeekDayOption
 }
 
 export default function CorrectScorePanel({
+  sport = 'football',
   counts,
   renderCrest,
   fetchJsonWithRetry,
 }: CorrectScorePanelProps) {
+  const isBasketball = sport === 'basketball';
+  const searchEndpoint = isBasketball ? '/api/basketball/search' : '/api/correct-score/search';
+  const predictEndpoint = isBasketball ? '/api/basketball/predict' : '/api/correct-score/predict';
+
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<string>('all');
   const [results, setResults] = useState<CorrectScoreSearchMatch[]>([]);
@@ -175,7 +234,8 @@ export default function CorrectScorePanel({
   const [weekDays, setWeekDays] = useState<WeekDayOption[]>([]);
 
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
-  const [prediction, setPrediction] = useState<CorrectScorePrediction | null>(null);
+  const [footballPred, setFootballPred] = useState<FootballCorrectScorePrediction | null>(null);
+  const [basketballPred, setBasketballPred] = useState<BasketballProjectedScorePrediction | null>(null);
   const [predicting, setPredicting] = useState(false);
   const [predictError, setPredictError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -186,6 +246,17 @@ export default function CorrectScorePanel({
     [weekDays, dayCounts]
   );
 
+  // Reset cached search list cleanly when sport switches
+  useEffect(() => {
+    setQuery('');
+    setResults([]);
+    setCachedPool([]);
+    setSelectedMatchId(null);
+    setPredictError(null);
+    setSearchError(null);
+    setHasSearched(false);
+  }, [sport]);
+
   const runSearch = useCallback(
     async (rawQ: string, rawScope: string) => {
       const seq = ++requestSeqRef.current;
@@ -195,7 +266,7 @@ export default function CorrectScorePanel({
         const params = new URLSearchParams();
         if (rawQ.trim()) params.set('q', rawQ.trim());
         params.set('scope', rawScope);
-        const data = await fetchJsonWithRetry(`/api/correct-score/search?${params.toString()}`);
+        const data = await fetchJsonWithRetry(`${searchEndpoint}?${params.toString()}`);
         if (seq !== requestSeqRef.current) return;
 
         const matches: CorrectScoreSearchMatch[] = Array.isArray(data?.matches) ? data.matches : [];
@@ -233,10 +304,9 @@ export default function CorrectScorePanel({
         }
       }
     },
-    [fetchJsonWithRetry]
+    [fetchJsonWithRetry, searchEndpoint]
   );
 
-  // Debounced search as user types or changes match window
   useEffect(() => {
     const timer = setTimeout(() => {
       runSearch(query, scope);
@@ -244,7 +314,6 @@ export default function CorrectScorePanel({
     return () => clearTimeout(timer);
   }, [query, scope, runSearch]);
 
-  // Instant typo-tolerant local feedback while waiting on live ESPN search
   const displayedMatches = useMemo(() => {
     if (!searching || !query.trim() || cachedPool.length === 0) return results;
     const localHits = filterAndRankMatches(
@@ -261,37 +330,60 @@ export default function CorrectScorePanel({
       setPredicting(true);
       setPredictError(null);
       try {
-        const data = await fetchJsonWithRetry<CorrectScorePrediction>('/api/correct-score/predict', {
+        const data = await fetchJsonWithRetry(predictEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ matchId, forceRefresh }),
         });
-        setPrediction(data);
+        if (isBasketball) {
+          setBasketballPred(data as BasketballProjectedScorePrediction);
+        } else {
+          setFootballPred(data as FootballCorrectScorePrediction);
+        }
       } catch (err: any) {
-        setPredictError(err?.message || 'Could not generate score prediction for this match.');
+        setPredictError(
+          err?.message ||
+            (isBasketball
+              ? 'Could not generate projected final score for this game.'
+              : 'Could not generate score prediction for this match.')
+        );
       } finally {
         setPredicting(false);
       }
     },
-    [fetchJsonWithRetry]
+    [fetchJsonWithRetry, predictEndpoint, isBasketball]
   );
 
+  const activePrediction = isBasketball ? basketballPred : footballPred;
+
   const handleCopyPrediction = useCallback(() => {
-    if (!prediction) return;
-    const lines = [
-      `Correct Score Prediction: ${prediction.homeTeam} vs ${prediction.awayTeam}`,
-      `${prediction.competition} • ${prediction.date} ${prediction.kickoff} WAT`,
-      `Most Likely Score: ${prediction.mostLikely.score} (${prediction.mostLikely.probabilityPct}% | ${prediction.oddsLabel}: ${prediction.mostLikely.estimatedOdds.toFixed(2)})`,
-      `Top Alternatives: ${prediction.alternatives
-        .map((a) => `${a.score} (${a.probabilityPct}%, ~${a.estimatedOdds.toFixed(2)})`)
-        .join(' | ')}`,
-      `Expected Goals (xG): ${prediction.expectedGoals.home.toFixed(2)} – ${prediction.expectedGoals.away.toFixed(2)} (Total ${prediction.expectedGoals.total.toFixed(2)})`,
-      ...prediction.whyThisScore.map((w) => `- ${w}`),
-    ];
-    navigator.clipboard.writeText(lines.join('\n')).catch(() => {});
+    if (isBasketball && basketballPred) {
+      const lines = [
+        `Projected Final Score (Points): ${basketballPred.homeTeam} vs ${basketballPred.awayTeam}`,
+        `${basketballPred.competition} • ${basketballPred.date} ${basketballPred.kickoff} WAT`,
+        `Projected Score: ${basketballPred.scoreDisplay} pts (Total ${basketballPred.projectedTotalPoints} pts)`,
+        `Win Outlook: ${basketballPred.homeTeam} ${basketballPred.winProbabilities.homeWin}% vs ${basketballPred.awayTeam} ${basketballPred.winProbabilities.awayWin}%`,
+        ...basketballPred.whyThisProjection.map((w) => `- ${w}`),
+      ];
+      navigator.clipboard.writeText(lines.join('\n')).catch(() => {});
+    } else if (!isBasketball && footballPred) {
+      const lines = [
+        `Correct Score Prediction: ${footballPred.homeTeam} vs ${footballPred.awayTeam}`,
+        `${footballPred.competition} • ${footballPred.date} ${footballPred.kickoff} WAT`,
+        `Most Likely Score: ${footballPred.mostLikely.score} (${footballPred.mostLikely.probabilityPct}% | ${footballPred.oddsLabel}: ${footballPred.mostLikely.estimatedOdds.toFixed(2)})`,
+        `Top Alternatives: ${footballPred.alternatives
+          .map((a) => `${a.score} (${a.probabilityPct}%, ~${a.estimatedOdds.toFixed(2)})`)
+          .join(' | ')}`,
+        `Expected Goals (xG): ${footballPred.expectedGoals.home.toFixed(2)} – ${footballPred.expectedGoals.away.toFixed(2)} (Total ${footballPred.expectedGoals.total.toFixed(2)})`,
+        ...footballPred.whyThisScore.map((w) => `- ${w}`),
+      ];
+      navigator.clipboard.writeText(lines.join('\n')).catch(() => {});
+    } else {
+      return;
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
-  }, [prediction]);
+  }, [isBasketball, basketballPred, footballPred]);
 
   const isSpecificDayScope = ISO_DATE_RE.test(scope);
 
@@ -303,14 +395,16 @@ export default function CorrectScorePanel({
           <div>
             <h3 className="text-sm font-bold uppercase tracking-wider flex items-center gap-2 text-amber-400">
               <Target className="w-4 h-4" />
-              <span>Correct Score Prediction</span>
+              <span>{isBasketball ? 'Projected Final Score' : 'Correct Score Prediction'}</span>
             </h3>
             <p className="text-[11px] text-zinc-400 mt-1">
-              Search any match, club, or league to get the top predicted exact scorelines.
+              {isBasketball
+                ? 'Search any basketball team or league to view projected final points, spread, and total outlook.'
+                : 'Search any match, club, or league to get the top predicted exact scorelines.'}
             </p>
           </div>
           <span className="shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider border bg-amber-500/15 border-amber-500/40 text-amber-300">
-            Exact Score
+            {isBasketball ? 'Points' : 'Exact Score'}
           </span>
         </div>
 
@@ -323,7 +417,7 @@ export default function CorrectScorePanel({
           className="space-y-2"
         >
           <label htmlFor="correct-score-search" className="text-xs font-semibold text-zinc-300 block">
-            1. Search Match, Club, or League
+            {isBasketball ? '1. Search Team, Game, or League' : '1. Search Match, Club, or League'}
           </label>
           <div className="relative">
             <Search className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -332,7 +426,11 @@ export default function CorrectScorePanel({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search match, club, or league (e.g., Al-Nassr vs Al-Hilal)..."
+              placeholder={
+                isBasketball
+                  ? 'Search NBA, WNBA, NCAA, EuroLeague, or team...'
+                  : 'Search match, club, or league (e.g., Al-Nassr vs Al-Hilal)...'
+              }
               className="w-full bg-zinc-950 border border-zinc-800 focus:border-amber-500 rounded-xl pl-10 pr-16 py-2.5 text-sm text-white placeholder:text-zinc-500 focus:outline-none transition"
             />
             <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
@@ -350,7 +448,9 @@ export default function CorrectScorePanel({
             </div>
           </div>
           <p className="text-[11px] text-zinc-500">
-            Typo-tolerant across global leagues &amp; cups (e.g., &ldquo;alnasar vs alhihl&rdquo;, &ldquo;man u&rdquo;, &ldquo;barca&rdquo;, &ldquo;saudi pro&rdquo;).
+            {isBasketball
+              ? 'Supports NBA, WNBA, G League, NCAA D1, EuroLeague, NBL & international games.'
+              : 'Typo-tolerant across global leagues & cups (e.g., "alnasar vs alhihl", "man u", "barca", "saudi pro").'}
           </p>
         </form>
 
@@ -434,7 +534,6 @@ export default function CorrectScorePanel({
           </div>
         </div>
 
-        {/* Search Error */}
         {searchError && (
           <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
@@ -456,7 +555,7 @@ export default function CorrectScorePanel({
           {displayedMatches.length === 0 && hasSearched && !searching ? (
             <div className="p-4 rounded-xl bg-zinc-950 border border-zinc-800 text-center space-y-2.5">
               <div className="text-xs font-semibold text-zinc-300">
-                No matches found in {formatWindowLabel(scope)}
+                No {isBasketball ? 'games' : 'matches'} found in {formatWindowLabel(scope)}
                 {query.trim() ? ` for "${query.trim()}"` : ''}.
               </div>
               {scope !== 'all' && allScopeMatchCount > 0 && (
@@ -467,11 +566,6 @@ export default function CorrectScorePanel({
                 >
                   Search All Upcoming ({allScopeMatchCount} found)
                 </button>
-              )}
-              {scope === 'all' && (
-                <p className="text-[11px] text-zinc-500">
-                  Try searching by club name, league name, or shorter spelling.
-                </p>
               )}
             </div>
           ) : (
@@ -527,7 +621,11 @@ export default function CorrectScorePanel({
                             : 'bg-zinc-900 text-amber-300 border-amber-500/30'
                         }`}
                       >
-                        {predicting && isSelected ? 'Loading...' : 'Predict Score'}
+                        {predicting && isSelected
+                          ? 'Loading...'
+                          : isBasketball
+                            ? 'Project Score'
+                            : 'Predict Score'}
                       </span>
                     </div>
                   </button>
@@ -538,7 +636,7 @@ export default function CorrectScorePanel({
         </div>
       </div>
 
-      {/* Right Column: Exact Score Prediction Output Card */}
+      {/* Right Column: Forecast Output Card */}
       <div className="lg:col-span-7">
         <div className="bg-zinc-900/90 rounded-2xl overflow-hidden shadow-2xl border border-amber-500/40">
           <div className="px-6 py-4 bg-zinc-950/90 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3">
@@ -547,21 +645,21 @@ export default function CorrectScorePanel({
               <div>
                 <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                    Correct Score Forecast
+                    {isBasketball ? 'Projected Final Score' : 'Correct Score Forecast'}
                   </h3>
                   <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border bg-amber-500/15 border-amber-500/40 text-amber-300">
-                    Exact Score
+                    {isBasketball ? 'Basketball Points' : 'Exact Score'}
                   </span>
                 </div>
                 <p className="text-[11px] text-zinc-400">
-                  {prediction
-                    ? `${prediction.competition} • ${prediction.date} ${prediction.kickoff} WAT`
-                    : 'Pick any match from the search list'}
+                  {activePrediction
+                    ? `${activePrediction.competition} • ${activePrediction.date} ${activePrediction.kickoff} WAT`
+                    : `Pick any ${isBasketball ? 'basketball game' : 'match'} from the search list`}
                 </p>
               </div>
             </div>
 
-            {prediction && (
+            {activePrediction && (
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -573,7 +671,7 @@ export default function CorrectScorePanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() => handlePredict(prediction.matchId, true)}
+                  onClick={() => handlePredict(activePrediction.matchId, true)}
                   disabled={predicting}
                   className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-amber-300 text-xs font-bold transition disabled:opacity-60"
                 >
@@ -592,104 +690,256 @@ export default function CorrectScorePanel({
           )}
 
           <div className="p-6 space-y-5">
-            {predicting && !prediction ? (
+            {predicting && !activePrediction ? (
               <div className="py-14 text-center space-y-3">
                 <Activity className="w-8 h-8 text-amber-400 animate-spin mx-auto" />
-                <div className="text-sm font-bold text-white">Calculating Exact Scorelines...</div>
-                <p className="text-xs text-zinc-400">Checking scoring rates, recent form, and confirmed absences.</p>
+                <div className="text-sm font-bold text-white">
+                  {isBasketball ? 'Projecting Final Points...' : 'Calculating Exact Scorelines...'}
+                </div>
+                <p className="text-xs text-zinc-400">
+                  Checking team strength, scoring rates, and confirmed absences.
+                </p>
               </div>
-            ) : !prediction ? (
+            ) : !activePrediction ? (
               <div className="py-12 text-center space-y-3">
                 <div className="w-14 h-14 rounded-2xl border flex items-center justify-center mx-auto bg-amber-500/10 border-amber-500/30">
                   <Sparkles className="w-6 h-6 text-amber-400" />
                 </div>
-                <div className="text-sm font-bold text-white">Search &amp; Select a Match</div>
+                <div className="text-sm font-bold text-white">
+                  {isBasketball ? 'Search & Select a Basketball Game' : 'Search & Select a Match'}
+                </div>
                 <p className="text-xs text-zinc-400 max-w-md mx-auto">
-                  Search any match, club, or league on the left and tap <strong className="text-amber-300">Predict Score</strong> to view the most likely exact scoreline, top 3 alternatives, expected goals (xG), and a plain-English summary.
+                  {isBasketball ? (
+                    <>
+                      Tap <strong className="text-amber-300">Project Score</strong> on any game to view the projected final points, spread/total outlook, and a plain-English summary.
+                    </>
+                  ) : (
+                    <>
+                      Search any match, club, or league on the left and tap <strong className="text-amber-300">Predict Score</strong> to view the most likely exact scoreline, top 3 alternatives, expected goals (xG), and a plain-English summary.
+                    </>
+                  )}
                 </p>
               </div>
-            ) : (
+            ) : isBasketball && basketballPred ? (
               <>
-                {/* Fixture Header */}
+                {/* Basketball Projected Final Score View */}
                 <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-4 flex items-center justify-between gap-4">
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    {renderCrest(prediction.homeLogo, prediction.homeTeam, 'w-8 h-8')}
+                    {renderCrest(basketballPred.homeLogo, basketballPred.homeTeam, 'w-8 h-8')}
                     <div className="min-w-0">
                       <div className="text-sm sm:text-base font-extrabold text-white truncate">
-                        {prediction.homeTeam}
+                        {basketballPred.homeTeam}
                       </div>
                       <div className="text-[11px] font-mono text-zinc-400">
-                        xG {prediction.expectedGoals.home.toFixed(2)}
+                        Win {basketballPred.winProbabilities.homeWin}%
                       </div>
                     </div>
                   </div>
                   <div className="text-center shrink-0 px-2">
                     <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
-                      {prediction.status === 'LIVE'
-                        ? `LIVE ${prediction.minute || ''}`
-                        : prediction.status === 'FINISHED'
-                          ? 'Full Time'
-                          : 'Kickoff'}
+                      {basketballPred.status === 'LIVE'
+                        ? `LIVE ${basketballPred.minute || ''}`
+                        : basketballPred.status === 'FINISHED'
+                          ? 'Final'
+                          : 'Tip-off'}
                     </div>
                     <div className="text-xs font-mono font-bold text-zinc-300 mt-0.5">
-                      {prediction.status === 'LIVE' || prediction.status === 'FINISHED'
-                        ? `${prediction.homeScore ?? 0} – ${prediction.awayScore ?? 0}`
-                        : `${prediction.kickoff} WAT`}
+                      {basketballPred.status === 'LIVE' || basketballPred.status === 'FINISHED'
+                        ? `${basketballPred.homeScore ?? 0} – ${basketballPred.awayScore ?? 0}`
+                        : `${basketballPred.kickoff} WAT`}
                     </div>
                   </div>
                   <div className="flex items-center justify-end gap-2.5 min-w-0 flex-1 text-right">
                     <div className="min-w-0">
                       <div className="text-sm sm:text-base font-extrabold text-white truncate">
-                        {prediction.awayTeam}
+                        {basketballPred.awayTeam}
                       </div>
                       <div className="text-[11px] font-mono text-zinc-400">
-                        xG {prediction.expectedGoals.away.toFixed(2)}
+                        Win {basketballPred.winProbabilities.awayWin}%
                       </div>
                     </div>
-                    {renderCrest(prediction.awayLogo, prediction.awayTeam, 'w-8 h-8')}
+                    {renderCrest(basketballPred.awayLogo, basketballPred.awayTeam, 'w-8 h-8')}
                   </div>
                 </div>
 
-                {/* Most Likely Exact Scoreline Hero */}
+                <div className="bg-gradient-to-br from-amber-500/15 via-zinc-950 to-zinc-950 border border-amber-500/45 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                      Projected Final Score (Points — not exact)
+                    </div>
+                    <div className="text-4xl sm:text-5xl font-mono font-black tracking-tight text-white">
+                      {basketballPred.scoreDisplay}
+                    </div>
+                    <p className="text-xs text-zinc-300">{basketballPred.scoringOutlook}</p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5 shrink-0 sm:w-52">
+                    <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-3 text-center">
+                      <div className="text-[10px] font-bold uppercase text-zinc-500">Total Pts</div>
+                      <div className="text-xl font-mono font-extrabold text-amber-400 mt-0.5">
+                        {basketballPred.projectedTotalPoints}
+                      </div>
+                    </div>
+                    <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-3 text-center">
+                      <div className="text-[10px] font-bold uppercase text-zinc-500">Proj. Spread</div>
+                      <div className="text-xl font-mono font-extrabold text-emerald-400 mt-0.5">
+                        {basketballPred.impliedSpreadLine > 0
+                          ? `+${basketballPred.impliedSpreadLine}`
+                          : basketballPred.impliedSpreadLine}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold uppercase tracking-wider text-zinc-400">
+                      Alternative Point-Band Scenarios
+                    </span>
+                    <span className="text-[10px] text-zinc-500">
+                      {basketballPred.usedBookmakerOdds
+                        ? 'Anchored to live lines + model'
+                        : 'Derived from records & scoring avg'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    {basketballPred.alternatives.map((alt) => (
+                      <div
+                        key={alt.label}
+                        className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-bold uppercase text-amber-300">
+                            {alt.label}
+                          </span>
+                          <span className="text-xs font-mono font-bold text-emerald-400">
+                            ~{alt.estimatedOdds.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="text-lg font-mono font-black text-white">
+                          {alt.homePoints} – {alt.awayPoints}
+                        </div>
+                        <div className="text-[10px] text-zinc-400 font-mono">
+                          {alt.range} • {alt.probabilityPct}%
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {basketballPred.keyAbsences?.impacted && basketballPred.keyAbsences.summaryNote && (
+                  <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-100 flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                    <div>
+                      <span className="font-bold text-amber-300">Key Player Absences Factored In: </span>
+                      <span>{basketballPred.keyAbsences.summaryNote}</span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="p-4 rounded-xl bg-zinc-950 border border-amber-500/30 space-y-2 text-xs">
+                  <div className="flex items-center gap-2 text-amber-400 font-bold">
+                    <Sparkles className="w-4 h-4" />
+                    <span>Why This Projection?</span>
+                  </div>
+                  <div className="space-y-1.5 leading-relaxed text-zinc-300">
+                    {basketballPred.whyThisProjection.slice(0, 6).map((line, i) => {
+                      const colonIdx = line.indexOf(':');
+                      if (colonIdx > 0 && colonIdx < 24) {
+                        return (
+                          <p key={i}>
+                            <strong className="text-white font-semibold">{line.slice(0, colonIdx)}:</strong>{' '}
+                            <span>{line.slice(colonIdx + 1).trim()}</span>
+                          </p>
+                        );
+                      }
+                      return <p key={i}>{line}</p>;
+                    })}
+                  </div>
+                </div>
+              </>
+            ) : footballPred ? (
+              <>
+                {/* Football Correct Score View (unchanged) */}
+                <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-4 flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    {renderCrest(footballPred.homeLogo, footballPred.homeTeam, 'w-8 h-8')}
+                    <div className="min-w-0">
+                      <div className="text-sm sm:text-base font-extrabold text-white truncate">
+                        {footballPred.homeTeam}
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        xG {footballPred.expectedGoals.home.toFixed(2)}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-center shrink-0 px-2">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                      {footballPred.status === 'LIVE'
+                        ? `LIVE ${footballPred.minute || ''}`
+                        : footballPred.status === 'FINISHED'
+                          ? 'Full Time'
+                          : 'Kickoff'}
+                    </div>
+                    <div className="text-xs font-mono font-bold text-zinc-300 mt-0.5">
+                      {footballPred.status === 'LIVE' || footballPred.status === 'FINISHED'
+                        ? `${footballPred.homeScore ?? 0} – ${footballPred.awayScore ?? 0}`
+                        : `${footballPred.kickoff} WAT`}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2.5 min-w-0 flex-1 text-right">
+                    <div className="min-w-0">
+                      <div className="text-sm sm:text-base font-extrabold text-white truncate">
+                        {footballPred.awayTeam}
+                      </div>
+                      <div className="text-[11px] font-mono text-zinc-400">
+                        xG {footballPred.expectedGoals.away.toFixed(2)}
+                      </div>
+                    </div>
+                    {renderCrest(footballPred.awayLogo, footballPred.awayTeam, 'w-8 h-8')}
+                  </div>
+                </div>
+
                 <div className="bg-gradient-to-br from-amber-500/15 via-zinc-950 to-zinc-950 border border-amber-500/45 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="space-y-1">
                     <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
                       Most Likely Exact Score
                     </div>
                     <div className="text-4xl sm:text-5xl font-mono font-black tracking-tight text-white">
-                      {prediction.mostLikely.score}
+                      {footballPred.mostLikely.score}
                     </div>
-                    <p className="text-xs text-zinc-300">{prediction.scoringOutlook}</p>
+                    <p className="text-xs text-zinc-300">{footballPred.scoringOutlook}</p>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5 shrink-0 sm:w-52">
                     <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-3 text-center">
                       <div className="text-[10px] font-bold uppercase text-zinc-500">Est. Chance</div>
                       <div className="text-xl font-mono font-extrabold text-amber-400 mt-0.5">
-                        {prediction.mostLikely.probabilityPct}%
+                        {footballPred.mostLikely.probabilityPct}%
                       </div>
                     </div>
                     <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-3 text-center">
-                      <div className="text-[10px] font-bold uppercase text-zinc-500">{prediction.oddsLabel}</div>
+                      <div className="text-[10px] font-bold uppercase text-zinc-500">{footballPred.oddsLabel}</div>
                       <div className="text-xl font-mono font-extrabold text-emerald-400 mt-0.5">
-                        ~{prediction.mostLikely.estimatedOdds.toFixed(2)}
+                        ~{footballPred.mostLikely.estimatedOdds.toFixed(2)}
                       </div>
                     </div>
                   </div>
                 </div>
 
-                {/* Top 3 Alternative Exact Scorelines */}
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-bold uppercase tracking-wider text-zinc-400">
                       Top 3 Alternative Scorelines
                     </span>
                     <span className="text-[10px] text-zinc-500">
-                      Odds shown are {prediction.oddsLabel.toLowerCase()}
+                      Odds shown are {footballPred.oddsLabel.toLowerCase()}
                     </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    {prediction.alternatives.map((alt, idx) => {
-                      const barPct = Math.min(100, Math.max(8, (alt.probabilityPct / Math.max(1, prediction.mostLikely.probabilityPct)) * 100));
+                    {footballPred.alternatives.map((alt, idx) => {
+                      const barPct = Math.min(
+                        100,
+                        Math.max(8, (alt.probabilityPct / Math.max(1, footballPred.mostLikely.probabilityPct)) * 100)
+                      );
                       return (
                         <div
                           key={alt.rawScore}
@@ -721,69 +971,64 @@ export default function CorrectScorePanel({
                   </div>
                 </div>
 
-                {/* Expected Goals & Quick Probabilities */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3">
                     <div className="text-[10px] text-zinc-500 uppercase font-bold">Total xG</div>
                     <div className="text-lg font-mono font-extrabold text-white mt-0.5">
-                      {prediction.expectedGoals.total.toFixed(2)}
+                      {footballPred.expectedGoals.total.toFixed(2)}
                     </div>
                     <div className="text-[10px] text-zinc-500 font-mono">
-                      {prediction.expectedGoals.home.toFixed(2)} – {prediction.expectedGoals.away.toFixed(2)}
+                      {footballPred.expectedGoals.home.toFixed(2)} – {footballPred.expectedGoals.away.toFixed(2)}
                     </div>
                   </div>
                   <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3">
                     <div className="text-[10px] text-zinc-500 uppercase font-bold">1 / X / 2</div>
                     <div className="text-xs font-mono font-bold text-cyan-300 mt-1">
-                      {prediction.probabilities.homeWin}% · {prediction.probabilities.draw}% · {prediction.probabilities.awayWin}%
+                      {footballPred.probabilities.homeWin}% · {footballPred.probabilities.draw}% · {footballPred.probabilities.awayWin}%
                     </div>
                     <div className="text-[10px] text-zinc-500 mt-0.5">Result outlook</div>
                   </div>
                   <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3">
                     <div className="text-[10px] text-zinc-500 uppercase font-bold">Both Score</div>
                     <div className="text-lg font-mono font-extrabold text-emerald-400 mt-0.5">
-                      {prediction.probabilities.bttsYes}%
+                      {footballPred.probabilities.bttsYes}%
                     </div>
                     <div className="text-[10px] text-zinc-500">BTTS Yes</div>
                   </div>
                   <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3">
                     <div className="text-[10px] text-zinc-500 uppercase font-bold">Over 2.5</div>
                     <div className="text-lg font-mono font-extrabold text-amber-300 mt-0.5">
-                      {prediction.probabilities.over25}%
+                      {footballPred.probabilities.over25}%
                     </div>
                     <div className="text-[10px] text-zinc-500">
-                      Over 1.5: {prediction.probabilities.over15}%
+                      Over 1.5: {footballPred.probabilities.over15}%
                     </div>
                   </div>
                 </div>
 
-                {/* Confirmed Key-Player Absences Callout */}
-                {prediction.keyAbsences?.impacted && prediction.keyAbsences.summaryNote && (
+                {footballPred.keyAbsences?.impacted && footballPred.keyAbsences.summaryNote && (
                   <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-100 flex items-start gap-2.5">
                     <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
                     <div>
                       <span className="font-bold text-amber-300">Key Player Absences Factored In: </span>
-                      <span>{prediction.keyAbsences.summaryNote}</span>
+                      <span>{footballPred.keyAbsences.summaryNote}</span>
                     </div>
                   </div>
                 )}
 
-                {/* Why This Score? Plain-English Summary (Max 6 lines) */}
                 <div className="p-4 rounded-xl bg-zinc-950 border border-amber-500/30 space-y-2 text-xs">
                   <div className="flex items-center gap-2 text-amber-400 font-bold">
                     <Sparkles className="w-4 h-4" />
                     <span>Why This Score?</span>
                   </div>
                   <div className="space-y-1.5 leading-relaxed text-zinc-300">
-                    {prediction.whyThisScore.slice(0, 6).map((line, i) => {
+                    {footballPred.whyThisScore.slice(0, 6).map((line, i) => {
                       const colonIdx = line.indexOf(':');
                       if (colonIdx > 0 && colonIdx < 24) {
-                        const prefix = line.slice(0, colonIdx);
-                        const rest = line.slice(colonIdx + 1).trim();
                         return (
                           <p key={i}>
-                            <strong className="text-white font-semibold">{prefix}:</strong>{' '}
-                            <span>{rest}</span>
+                            <strong className="text-white font-semibold">{line.slice(0, colonIdx)}:</strong>{' '}
+                            <span>{line.slice(colonIdx + 1).trim()}</span>
                           </p>
                         );
                       }
@@ -792,7 +1037,7 @@ export default function CorrectScorePanel({
                   </div>
                 </div>
               </>
-            )}
+            ) : null}
           </div>
         </div>
       </div>

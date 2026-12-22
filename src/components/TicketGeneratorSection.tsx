@@ -44,6 +44,7 @@ import CompetitionMultiSelect from './CompetitionMultiSelect';
 import CorrectScorePanel from './CorrectScorePanel';
 
 export type GeneratorMode = 'combined' | 'per-leg' | 'auto-surest' | 'correct-score';
+export type GeneratorSport = 'football' | 'basketball';
 
 export type ScheduleWindowScope = 'today' | 'tomorrow' | 'all' | string;
 
@@ -244,6 +245,7 @@ export default function TicketGeneratorSection({
   renderCrest,
   fetchJsonWithRetry,
 }: TicketGeneratorSectionProps) {
+  const [activeSport, setActiveSport] = useState<GeneratorSport>('football');
   const [activeMode, setActiveMode] = useState<GeneratorMode>('combined');
 
   const [combinedState, setCombinedState] = useState<ModeState>(() => {
@@ -336,64 +338,145 @@ export default function TicketGeneratorSection({
   const [dayCounts, setDayCounts] = useState<Record<string, number>>({});
   const [weekDays, setWeekDays] = useState<WeekDayOption[]>([]);
 
-  const displayCounts = liveCounts ?? {
-    today: counts.today,
-    tomorrow: counts.tomorrow ?? 0,
-    all: counts.all,
-  };
-
-  const displayWeekDays = useMemo(
-    () => (weekDays.length > 0 ? weekDays : buildFallbackWeekDays(dayCounts)),
-    [weekDays, dayCounts]
+  const [bballCombinedState, setBballCombinedState] = useState<ModeState>(() =>
+    createInitialModeState('combined')
   );
+  const [bballPerLegState, setBballPerLegState] = useState<ModeState>(() =>
+    createInitialModeState('per-leg')
+  );
+  const [bballAutoSurestState, setBballAutoSurestState] = useState<ModeState>(() =>
+    createInitialModeState('auto-surest')
+  );
+  const [bballCompetitionsByScope, setBballCompetitionsByScope] = useState<
+    Record<string, { id: string; name: string; count: number; region?: string }[]>
+  >({});
+  const [bballCounts, setBballCounts] = useState<{ today: number; tomorrow: number; all: number }>({
+    today: 0,
+    tomorrow: 0,
+    all: 0,
+  });
+  const [bballDayCounts, setBballDayCounts] = useState<Record<string, number>>({});
+  const [bballWeekDays, setBballWeekDays] = useState<WeekDayOption[]>([]);
+
+  const isBasketball = activeSport === 'basketball';
+
+  const displayCounts = isBasketball
+    ? bballCounts
+    : liveCounts ?? {
+        today: counts.today,
+        tomorrow: counts.tomorrow ?? 0,
+        all: counts.all,
+      };
+
+  const activeDayCounts = isBasketball ? bballDayCounts : dayCounts;
+  const displayWeekDays = useMemo(() => {
+    const src = isBasketball ? bballWeekDays : weekDays;
+    return src.length > 0 ? src : buildFallbackWeekDays(activeDayCounts);
+  }, [isBasketball, bballWeekDays, weekDays, activeDayCounts]);
 
   const fetchWindowMarkets = useCallback(
-    async (scope: ScheduleWindowScope) => {
+    async (scope: ScheduleWindowScope, sportOverride?: GeneratorSport) => {
+      const targetSport = sportOverride ?? activeSport;
+      const endpoint =
+        targetSport === 'basketball'
+          ? `/api/basketball/markets?scope=${encodeURIComponent(scope)}`
+          : `/api/odds/markets?scope=${encodeURIComponent(scope)}`;
       try {
-        const data = await fetchJsonWithRetry(`/api/odds/markets?scope=${encodeURIComponent(scope)}`);
-        if (data?.counts) {
-          setLiveCounts({
-            today: Number(data.counts.today || 0),
-            tomorrow: Number(data.counts.tomorrow || 0),
-            all: Number(data.counts.all || 0),
-          });
-        }
-        if (data?.dayCounts && typeof data.dayCounts === 'object') {
-          setDayCounts(data.dayCounts);
-        }
-        if (Array.isArray(data?.weekDays) && data.weekDays.length > 0) {
-          setWeekDays(data.weekDays);
-        }
-        if (Array.isArray(data?.competitions)) {
-          setWindowCompetitionsByScope((prev) => ({
-            ...prev,
-            [scope]: data.competitions,
-          }));
+        const data = await fetchJsonWithRetry(endpoint);
+        if (targetSport === 'basketball') {
+          if (data?.counts) {
+            setBballCounts({
+              today: Number(data.counts.today || 0),
+              tomorrow: Number(data.counts.tomorrow || 0),
+              all: Number(data.counts.all || 0),
+            });
+          }
+          if (data?.dayCounts && typeof data.dayCounts === 'object') {
+            setBballDayCounts(data.dayCounts);
+          }
+          if (Array.isArray(data?.weekDays) && data.weekDays.length > 0) {
+            setBballWeekDays(data.weekDays);
+          }
+          if (Array.isArray(data?.competitions)) {
+            setBballCompetitionsByScope((prev) => ({
+              ...prev,
+              [scope]: data.competitions,
+            }));
+          }
+        } else {
+          if (data?.counts) {
+            setLiveCounts({
+              today: Number(data.counts.today || 0),
+              tomorrow: Number(data.counts.tomorrow || 0),
+              all: Number(data.counts.all || 0),
+            });
+          }
+          if (data?.dayCounts && typeof data.dayCounts === 'object') {
+            setDayCounts(data.dayCounts);
+          }
+          if (Array.isArray(data?.weekDays) && data.weekDays.length > 0) {
+            setWeekDays(data.weekDays);
+          }
+          if (Array.isArray(data?.competitions)) {
+            setWindowCompetitionsByScope((prev) => ({
+              ...prev,
+              [scope]: data.competitions,
+            }));
+          }
         }
       } catch {
         // retain previous window counts if refresh is temporarily delayed
       }
     },
-    [fetchJsonWithRetry]
+    [fetchJsonWithRetry, activeSport]
   );
 
   const getState = useCallback(
-    (mode: GeneratorMode) =>
-      mode === 'combined' ? combinedState : mode === 'per-leg' ? perLegState : autoSurestState,
-    [combinedState, perLegState, autoSurestState]
+    (mode: GeneratorMode) => {
+      if (activeSport === 'basketball') {
+        return mode === 'combined'
+          ? bballCombinedState
+          : mode === 'per-leg'
+            ? bballPerLegState
+            : bballAutoSurestState;
+      }
+      return mode === 'combined'
+        ? combinedState
+        : mode === 'per-leg'
+          ? perLegState
+          : autoSurestState;
+    },
+    [
+      activeSport,
+      combinedState,
+      perLegState,
+      autoSurestState,
+      bballCombinedState,
+      bballPerLegState,
+      bballAutoSurestState,
+    ]
   );
 
-  const patchState = useCallback((mode: GeneratorMode, updater: (prev: ModeState) => ModeState) => {
-    if (mode === 'combined') {
-      setCombinedState(updater);
-    } else if (mode === 'per-leg') {
-      setPerLegState(updater);
-    } else if (mode === 'auto-surest') {
-      setAutoSurestState(updater);
-    }
-  }, []);
+  const patchState = useCallback(
+    (mode: GeneratorMode, updater: (prev: ModeState) => ModeState) => {
+      if (activeSport === 'basketball') {
+        if (mode === 'combined') setBballCombinedState(updater);
+        else if (mode === 'per-leg') setBballPerLegState(updater);
+        else if (mode === 'auto-surest') setBballAutoSurestState(updater);
+        return;
+      }
+      if (mode === 'combined') {
+        setCombinedState(updater);
+      } else if (mode === 'per-leg') {
+        setPerLegState(updater);
+      } else if (mode === 'auto-surest') {
+        setAutoSurestState(updater);
+      }
+    },
+    [activeSport]
+  );
 
-  // Persist active generator tickets locally whenever they change
+  // Persist active generator tickets locally whenever they change (Football stays 100% compatible)
   useEffect(() => {
     saveActiveGeneratorTicket('combined', combinedState.ticket);
   }, [combinedState.ticket]);
@@ -408,7 +491,14 @@ export default function TicketGeneratorSection({
 
   const allTrackedMatchIds = useMemo(() => {
     const ids = new Set<string>();
-    [combinedState.ticket, perLegState.ticket, autoSurestState.ticket].forEach((t) => {
+    [
+      combinedState.ticket,
+      perLegState.ticket,
+      autoSurestState.ticket,
+      bballCombinedState.ticket,
+      bballPerLegState.ticket,
+      bballAutoSurestState.ticket,
+    ].forEach((t) => {
       if (t && Array.isArray(t.legs)) {
         t.legs.forEach((l: any) => {
           if (l?.matchId) ids.add(String(l.matchId));
@@ -416,7 +506,14 @@ export default function TicketGeneratorSection({
       }
     });
     return Array.from(ids).sort();
-  }, [combinedState.ticket, perLegState.ticket, autoSurestState.ticket]);
+  }, [
+    combinedState.ticket,
+    perLegState.ticket,
+    autoSurestState.ticket,
+    bballCombinedState.ticket,
+    bballPerLegState.ticket,
+    bballAutoSurestState.ticket,
+  ]);
 
   const matchIdsKey = allTrackedMatchIds.join(',');
 
@@ -452,17 +549,13 @@ export default function TicketGeneratorSection({
   }, [matchIdsKey, refreshTicketOutcomes]);
 
   const activeScope =
-    activeMode === 'combined'
-      ? combinedState.scope
-      : activeMode === 'per-leg'
-        ? perLegState.scope
-        : activeMode === 'auto-surest'
-          ? autoSurestState.scope
-          : 'all';
+    activeMode === 'correct-score'
+      ? 'all'
+      : getState(activeMode).scope;
   useEffect(() => {
     if (activeMode === 'correct-score') return;
-    fetchWindowMarkets(activeScope);
-  }, [activeMode, activeScope, fetchWindowMarkets]);
+    fetchWindowMarkets(activeScope, activeSport);
+  }, [activeMode, activeScope, activeSport, fetchWindowMarkets]);
 
   const handleGenerateForMode = useCallback(
     async (
@@ -476,8 +569,7 @@ export default function TicketGeneratorSection({
         competitions?: string[];
       }
     ) => {
-      const current =
-        mode === 'combined' ? combinedState : mode === 'per-leg' ? perLegState : autoSurestState;
+      const current = getState(mode);
       const isAutoSurest = mode === 'auto-surest';
       const nextTargetOddsStr = String(overrides?.targetOdds ?? current.targetOdds);
       const nextRate = isAutoSurest
@@ -486,6 +578,10 @@ export default function TicketGeneratorSection({
       const nextScope = overrides?.scope ?? current.scope;
       const nextComps = overrides?.competitions ?? current.competitions;
       const compParam = nextComps.length > 0 ? nextComps.join(',') : 'ALL';
+      const generateEndpoint =
+        activeSport === 'basketball'
+          ? '/api/basketball/ticket/generate'
+          : '/api/ticket/generate';
 
       patchState(mode, (prev) => ({
         ...prev,
@@ -499,10 +595,11 @@ export default function TicketGeneratorSection({
 
       try {
         const targetNum = Math.max(1.1, Number(nextTargetOddsStr) || 2.0);
-        const result = await fetchJsonWithRetry('/api/ticket/generate', {
+        const result = await fetchJsonWithRetry(generateEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            sport: activeSport,
             ticketMode: mode,
             targetOdds: targetNum,
             minSuccessRate: nextRate,
@@ -520,6 +617,7 @@ export default function TicketGeneratorSection({
           variationSeed: overrideSeed,
           ticket: {
             ...result,
+            sport: activeSport,
             legs: uniqueLegs,
             legCount: uniqueLegs.length,
             ticketMode: mode,
@@ -540,7 +638,7 @@ export default function TicketGeneratorSection({
         }));
       }
     },
-    [combinedState, perLegState, autoSurestState, patchState, fetchJsonWithRetry]
+    [activeSport, getState, patchState, fetchJsonWithRetry]
   );
 
   const handleRegenerateForMode = useCallback(
@@ -582,10 +680,15 @@ export default function TicketGeneratorSection({
                 ? Math.max(75, current.rate - 2)
                 : Math.max(40, current.rate - 5);
 
-        const res = await fetchJsonWithRetry('/api/ticket/swap-leg', {
+        const swapEndpoint =
+          activeSport === 'basketball'
+            ? '/api/basketball/ticket/swap-leg'
+            : '/api/ticket/swap-leg';
+        const res = await fetchJsonWithRetry(swapEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            sport: activeSport,
             ticketMode: mode,
             matchId: legToSwap.matchId,
             currentSelectionId: legToSwap.selectionId,
@@ -638,7 +741,7 @@ export default function TicketGeneratorSection({
         }));
       }
     },
-    [getState, patchState, fetchJsonWithRetry]
+    [activeSport, getState, patchState, fetchJsonWithRetry]
   );
 
   const handleRemoveLegForMode = useCallback(
@@ -721,7 +824,9 @@ export default function TicketGeneratorSection({
         }
       }
       if (mode === 'correct-score') return;
-      saveActiveGeneratorTicket(mode, null);
+      if (activeSport === 'football') {
+        saveActiveGeneratorTicket(mode, null);
+      }
       patchState(mode, (prev) => ({
         ...prev,
         ticket: null,
@@ -731,7 +836,7 @@ export default function TicketGeneratorSection({
       }));
       setConfirmDeleteMode(null);
     },
-    [getState, currentUser, patchState]
+    [activeSport, getState, currentUser, patchState]
   );
 
   const handleClearAllTickets = useCallback(
@@ -807,8 +912,8 @@ export default function TicketGeneratorSection({
       : null;
     const isSelectedDayEmpty =
       isSpecificDayScope &&
-      (activeDayOption ? activeDayOption.count === 0 : (dayCounts[state.scope] ?? 0) === 0) &&
-      Object.keys(dayCounts).length > 0;
+      (activeDayOption ? activeDayOption.count === 0 : (activeDayCounts[state.scope] ?? 0) === 0) &&
+      Object.keys(activeDayCounts).length > 0;
 
     const isWindowShortage =
       state.scope !== 'all' &&
@@ -816,8 +921,9 @@ export default function TicketGeneratorSection({
         (state.ticket &&
           (state.ticket.legs?.length === 0 ||
             (!state.ticket.targetAchieved && Number(state.ticket.actualCombinedOdds) < Number(state.ticket.targetOdds)))));
-    const activeWindowCompetitions =
-      windowCompetitionsByScope[state.scope] ?? (isSpecificDayScope ? [] : allCompetitions);
+    const activeWindowCompetitions = isBasketball
+      ? bballCompetitionsByScope[state.scope] ?? []
+      : windowCompetitionsByScope[state.scope] ?? (isSpecificDayScope ? [] : allCompetitions);
 
     const settlement =
       state.ticket && Array.isArray(state.ticket.legs) && state.ticket.legs.length > 0
@@ -1118,6 +1224,7 @@ export default function TicketGeneratorSection({
               selectedIds={state.competitions}
               onChange={(nextIds) => patchState(mode, (prev) => ({ ...prev, competitions: nextIds }))}
               accent={isAutoSurest ? 'cyan' : isPerLeg ? 'indigo' : 'emerald'}
+              sport={activeSport}
             />
           </div>
 
@@ -1177,7 +1284,8 @@ export default function TicketGeneratorSection({
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider">
-                      Game Ticket {state.ticket?.ticketId ? `• ${state.ticket.ticketId}` : ''}
+                      {state.ticket?.sport === 'basketball' || isBasketball ? 'Basketball Ticket' : 'Game Ticket'}{' '}
+                      {state.ticket?.ticketId ? `• ${state.ticket.ticketId}` : ''}
                     </h3>
                     <span
                       className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border ${
@@ -1778,13 +1886,50 @@ export default function TicketGeneratorSection({
   return (
     <div className="space-y-8">
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-2xl font-bold text-white flex items-center gap-2.5">
-            <Ticket className="w-6 h-6 text-emerald-400" />
-            <span>Odds &amp; Game Ticket Generator</span>
-          </h2>
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="text-2xl font-bold text-white flex items-center gap-2.5">
+              <Ticket className="w-6 h-6 text-emerald-400" />
+              <span>Odds &amp; Game Ticket Generator</span>
+            </h2>
+            {/* Sport Switcher (Football default keeps existing slips & routes 100% compatible) */}
+            <div
+              role="tablist"
+              aria-label="Select Sport"
+              className="inline-flex items-center p-1 rounded-xl bg-zinc-900 border border-zinc-800"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSport === 'football'}
+                onClick={() => setActiveSport('football')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                  activeSport === 'football'
+                    ? 'bg-emerald-500 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Football
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeSport === 'basketball'}
+                onClick={() => setActiveSport('basketball')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+                  activeSport === 'basketball'
+                    ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                Basketball
+              </button>
+            </div>
+          </div>
           <p className="text-zinc-400 text-sm">
-            Choose Estimated Ticket Success Rate, Each-Leg Success Rate, Target Odds Only (Auto-Surest), or Correct Score Prediction.
+            {isBasketball
+              ? 'Basketball single markets (Moneyline, Spread / Handicap, Totals Over/Under) & Projected Final Score across NBA, WNBA, G League, NCAA D1, EuroLeague, NBL & global tournaments.'
+              : 'Choose Estimated Ticket Success Rate, Each-Leg Success Rate, Target Odds Only (Auto-Surest), or Correct Score Prediction.'}
           </p>
         </div>
 
@@ -1985,14 +2130,18 @@ export default function TicketGeneratorSection({
                 <Target className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="text-sm font-extrabold truncate">Correct Score Prediction</div>
+                <div className="text-sm font-extrabold truncate">
+                  {isBasketball ? 'Projected Final Score' : 'Correct Score Prediction'}
+                </div>
                 <div className="text-[11px] text-zinc-400 line-clamp-1">
-                  Search any match, club, or league to get the top predicted exact scorelines.
+                  {isBasketball
+                    ? 'Search any basketball game to view projected final points & totals.'
+                    : 'Search any match, club, or league to get the top predicted exact scorelines.'}
                 </div>
               </div>
             </div>
             <span className="shrink-0 px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-[10px] font-mono font-bold text-amber-300">
-              Score
+              {isBasketball ? 'Pts' : 'Score'}
             </span>
           </button>
         </div>
@@ -2003,6 +2152,7 @@ export default function TicketGeneratorSection({
       <div className={activeMode === 'auto-surest' ? 'block' : 'hidden'}>{renderModeWorkspace('auto-surest')}</div>
       <div className={activeMode === 'correct-score' ? 'block' : 'hidden'}>
         <CorrectScorePanel
+          sport={activeSport}
           counts={displayCounts}
           renderCrest={renderCrest}
           fetchJsonWithRetry={fetchJsonWithRetry}
