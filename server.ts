@@ -12,6 +12,7 @@ import {
   extractAutoSummary,
   generateMatchAnalysis,
   getUpcomingWeekDays,
+  isCombinedOutcomeSelection,
   matchesCompetitionFilter,
   normalizeScheduleScope,
   normalizeTeamKey,
@@ -2486,14 +2487,14 @@ app.post('/api/odds/swap-leg', (req, res) => {
       Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : []
     );
     if (currentSelectionId) excludedSelectionIds.add(currentSelectionId);
+    if (matchId) excludedMatchIds.add(matchId);
 
     const calibratedMatches = getCalibratedMatchesWithOdds();
     const currentMatch = calibratedMatches.find((m) => m.id === matchId);
     const currentSel = currentMatch?.odds?.selections.find((s) => s.id === currentSelectionId);
     const targetLegOdds = currentSel?.decimalOdds || 1.35;
 
-    // 1. Try finding another qualifying market on the SAME match first? Or pick an alternative match leg!
-    // Try an alternative match first so the user gets a fresh game, falling back to another market on the same match.
+    // Strictly return a single standalone outcome from a different fixture not already on the ticket.
     const candidates: { match: NormalizedMatch; sel: OddsSelection; score: number }[] = [];
 
     for (const m of calibratedMatches) {
@@ -2501,17 +2502,18 @@ app.post('/api/odds/swap-leg', (req, res) => {
       if (!matchesCompetitionFilter(m, compFilter)) continue;
       if (excludedMatchIds.has(m.id)) continue;
 
-      const sels = (m.odds?.selections || []).filter((s) => !excludedSelectionIds.has(s.id));
+      const sels = (m.odds?.selections || []).filter(
+        (s) => !excludedSelectionIds.has(s.id) && !isCombinedOutcomeSelection(s, m)
+      );
       for (const s of sels) {
         if (riskMode === 'safe' && s.estimatedProb < 70) continue;
         if (riskMode === 'balanced' && s.decimalOdds < 1.12) continue;
         const oddsDiff = Math.abs(Math.log(s.decimalOdds) - Math.log(targetLegOdds));
-        const sameMatchPenalty = m.id === matchId ? 0.35 : 0;
         const probReward = riskMode === 'safe' ? -s.estimatedProb * 0.005 : -s.estimatedProb * 0.002;
         candidates.push({
           match: m,
           sel: s,
-          score: oddsDiff + sameMatchPenalty + probReward,
+          score: oddsDiff + probReward,
         });
       }
     }
@@ -2563,14 +2565,19 @@ app.post('/api/odds/swap-leg', (req, res) => {
 
 function getExpandedMatchesForTickets(): { match: NormalizedMatch; selections: OddsSelection[] }[] {
   const results: { match: NormalizedMatch; selections: OddsSelection[] }[] = [];
+  const seenMatchIds = new Set<string>();
   for (const m of centralDatabase.matches) {
     if ((m.status !== 'LIVE' && m.status !== 'UPCOMING') || !m.odds || !Array.isArray(m.odds.selections) || m.odds.selections.length === 0) {
       continue;
     }
+    if (seenMatchIds.has(m.id)) continue;
     try {
       const report = getOrComputeReport(m);
-      const selections = expandMatchTicketMarkets(m, report);
+      const selections = expandMatchTicketMarkets(m, report).filter(
+        (s) => !isCombinedOutcomeSelection(s, m)
+      );
       if (selections.length > 0) {
+        seenMatchIds.add(m.id);
         results.push({ match: m, selections });
       }
     } catch (err) {
@@ -2659,6 +2666,7 @@ app.post('/api/ticket/swap-leg', (req, res) => {
       Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : []
     );
     if (currentSelectionId) excludedSelectionIds.add(currentSelectionId);
+    if (matchId) excludedMatchIds.add(matchId);
 
     const expanded = getExpandedMatchesForTickets();
     const candidates: { match: NormalizedMatch; sel: OddsSelection; score: number }[] = [];
@@ -2670,12 +2678,12 @@ app.post('/api/ticket/swap-leg', (req, res) => {
 
       for (const s of selections) {
         if (excludedSelectionIds.has(s.id)) continue;
+        if (isCombinedOutcomeSelection(s, match)) continue;
         if (s.estimatedProb < minSuccessRate) continue;
         const oddsDiff = Math.abs(Math.log(s.decimalOdds) - Math.log(targetLegOdds));
-        const sameMatchPenalty = match.id === matchId ? 0.35 : 0;
         const score = isAutoSurest
-          ? -s.estimatedProb * 0.03 + oddsDiff * 0.35 + sameMatchPenalty
-          : oddsDiff + sameMatchPenalty + (minSuccessRate >= 70 ? -s.estimatedProb * 0.004 : 0);
+          ? -s.estimatedProb * 0.03 + oddsDiff * 0.35
+          : oddsDiff + (minSuccessRate >= 70 ? -s.estimatedProb * 0.004 : 0);
         candidates.push({
           match,
           sel: s,

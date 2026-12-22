@@ -6,6 +6,7 @@ import {
   expandMatchTicketMarkets,
   generateMatchAnalysis,
   getUpcomingWeekDays,
+  isCombinedOutcomeSelection,
   normalizeScheduleScope,
   parseCompetitionFilter,
   resolveScheduleScopeTargetDate,
@@ -431,8 +432,6 @@ describe('SportyBet market expansion and H2H/form/positional probability calcula
       'Double Chance',
       'Over/Under',
       'GG/NG',
-      '1X2 & GG/NG',
-      'Double Chance & Over/Under 1.5',
       'Handicap 0:1',
       'Handicap 1:0',
       '1st Half Corners',
@@ -441,7 +440,15 @@ describe('SportyBet market expansion and H2H/form/positional probability calcula
       assert.ok(marketLabels.has(expectedMarket), `Missing expanded SportyBet market: ${expectedMarket}`);
     }
 
+    // Combined/joined markets must never be generated
+    assert.ok(!marketLabels.has('1X2 & GG/NG'));
+    assert.ok(!marketLabels.has('Double Chance & Over/Under 1.5'));
     for (const sel of expanded) {
+      assert.equal(
+        isCombinedOutcomeSelection(sel, match),
+        false,
+        `Unexpected combined outcome emitted by expandMatchTicketMarkets: ${sel.marketLabel} / ${sel.selectionLabel}`
+      );
       const lines = (sel.whyProbability || '').split('\n').filter(Boolean);
       assert.ok(
         sel.whyProbability &&
@@ -457,7 +464,7 @@ describe('SportyBet market expansion and H2H/form/positional probability calcula
       );
     }
 
-    // Verify ticket generator passes whyProbability down onto legs
+    // Verify ticket generator passes whyProbability down onto legs and uses standalone markets only
     const ticket = buildGameTicket([{ match, selections: expanded }], today, {
       ticketMode: 'per-leg',
       targetOdds: 1.5,
@@ -472,12 +479,13 @@ describe('SportyBet market expansion and H2H/form/positional probability calcula
         ticket.legs[0].whyProbability.includes('Needs:') &&
         ticket.legs[0].whyProbability.includes('Main risk:')
     );
-
-    // Ensure 1X2 & GG/NG explains both winning AND GG/NG (not just GG/NG)
-    const comboGG = expanded.find((s) => s.marketLabel === '1X2 & GG/NG' && s.selectionKey === '1_GG');
-    assert.ok(comboGG?.whyProbability?.includes('wins AND both teams score'));
-    const comboNG = expanded.find((s) => s.marketLabel === '1X2 & GG/NG' && s.selectionKey === '1_NG');
-    assert.ok(comboNG?.whyProbability?.includes('wins AND keeps a clean sheet'));
+    assert.ok(ticket.legs.every((l) => !isCombinedOutcomeSelection({
+      id: l.selectionId,
+      market: l.market,
+      marketLabel: l.marketLabel,
+      selectionLabel: l.predictionLabel,
+      shortPick: l.shortPick,
+    }, { homeTeam: l.homeTeam, awayTeam: l.awayTeam })));
 
     // Ensure formatWhyProbabilityLines handles team names containing "ng" on 1X2 & GG/NG
     const sportingCombo = formatWhyProbabilityLines({
@@ -979,5 +987,138 @@ describe('multi-select competition filter & expanded league pool', () => {
     assert.equal(sunTicket.availableMatchesCount, 0);
     assert.equal(sunTicket.canSwitchToAllGames, true);
     assert.ok(sunTicket.note && sunTicket.note.includes('Sun, Dec 27'));
+  });
+
+  it('strictly disallows combined/joined outcomes and duplicate match IDs across all three generator modes', () => {
+    const today = '2026-12-22';
+
+    // Reject combo/joined patterns
+    assert.equal(
+      isCombinedOutcomeSelection({ market: 'COMBO', marketLabel: 'Bet Builder', selectionLabel: 'Home Win' }),
+      true
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: '1X2', marketLabel: '1X2 & GG/NG', selectionLabel: 'Home Win & GG' }),
+      true
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: 'OVER_UNDER', marketLabel: 'Special', selectionLabel: 'Home Win & Over 1.5 Goals' }),
+      true
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: 'GG_NG', marketLabel: 'Match Special', selectionLabel: 'Draw and BTTS' }),
+      true
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: 'DOUBLE_CHANCE', marketLabel: 'DC Combo', selectionLabel: '1X & Under 3.5' }),
+      true
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: '1X2', marketLabel: 'Multi', selectionLabel: 'Team to Win + BTTS' }),
+      true
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: '1X2', marketLabel: 'Multi', shortPick: '1+O1.5' }),
+      true
+    );
+
+    // Allow standalone markets, signed handicaps, and team names containing '&'
+    assert.equal(
+      isCombinedOutcomeSelection({ market: 'OVER_UNDER', marketLabel: 'Over/Under', selectionLabel: 'Over 1.5 Goals', shortPick: 'Over 1.5' }),
+      false
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: 'EARLY_PAYOUT', marketLabel: '1X2 - 1UP', selectionLabel: 'Home Win (1UP)', shortPick: '1 (1UP)' }),
+      false
+    );
+    assert.equal(
+      isCombinedOutcomeSelection({ market: 'HANDICAP', marketLabel: 'Handicap 0:1', selectionLabel: 'Arsenal (+1) Handicap 0:1', shortPick: 'Home (+1)' }),
+      false
+    );
+    assert.equal(
+      isCombinedOutcomeSelection(
+        { market: '1X2', marketLabel: '1X2', selectionLabel: 'Brighton & Hove Albion Win', shortPick: '1' },
+        { homeTeam: 'Brighton & Hove Albion', awayTeam: 'Chelsea' }
+      ),
+      false
+    );
+
+    const makeComboAndStandalone = (matchId: string): OddsSelection[] => [
+      {
+        id: `${matchId}:COMBO:1_O15`,
+        matchId,
+        market: 'COMBO',
+        marketLabel: '1X2 & Over/Under 1.5',
+        selectionKey: '1_O15',
+        selectionLabel: `Home ${matchId} Win & Over 1.5 Goals`,
+        shortPick: '1 & O1.5',
+        line: 1.5,
+        americanOdds: '-200',
+        decimalOdds: 1.5,
+        impliedProb: 90,
+        modelProb: 95,
+        estimatedProb: 95,
+        provider: 'Test',
+        isLiveOdds: false,
+      },
+      {
+        id: `${matchId}:JOINED:DRAW_BTTS`,
+        matchId,
+        market: '1X2',
+        marketLabel: 'Special',
+        selectionKey: 'X_BTTS',
+        selectionLabel: 'Draw and BTTS',
+        shortPick: 'X + BTTS',
+        line: null,
+        americanOdds: '-150',
+        decimalOdds: 1.67,
+        impliedProb: 88,
+        modelProb: 94,
+        estimatedProb: 94,
+        provider: 'Test',
+        isLiveOdds: false,
+      },
+      ...makeSelections(matchId),
+    ];
+
+    // Intentionally include duplicate match entry for dup-1
+    const pool = [
+      { match: makeMatch('dup-1', today, 'eng.1'), selections: makeComboAndStandalone('dup-1') },
+      { match: makeMatch('dup-1', today, 'eng.1'), selections: makeComboAndStandalone('dup-1') },
+      { match: makeMatch('dup-2', today, 'esp.1'), selections: makeComboAndStandalone('dup-2') },
+    ];
+
+    for (const ticketMode of ['combined', 'per-leg', 'auto-surest'] as const) {
+      const ticket = buildGameTicket(pool, today, {
+        ticketMode,
+        targetOdds: 2.0,
+        minSuccessRate: ticketMode === 'auto-surest' ? 0 : 75,
+        targetSuccessRate: ticketMode === 'auto-surest' ? 0 : 75,
+        scheduleScope: 'today',
+        competition: 'ALL',
+      });
+      const matchIds = ticket.legs.map((l) => l.matchId);
+      assert.equal(
+        new Set(matchIds).size,
+        matchIds.length,
+        `Mode ${ticketMode} produced duplicate match IDs: ${matchIds.join(', ')}`
+      );
+      for (const leg of ticket.legs) {
+        assert.equal(
+          isCombinedOutcomeSelection(
+            {
+              id: leg.selectionId,
+              market: leg.market,
+              marketLabel: leg.marketLabel,
+              selectionLabel: leg.predictionLabel,
+              shortPick: leg.shortPick,
+            },
+            { homeTeam: leg.homeTeam, awayTeam: leg.awayTeam }
+          ),
+          false,
+          `Mode ${ticketMode} leaked combined outcome: ${leg.marketLabel} / ${leg.predictionLabel}`
+        );
+      }
+    }
   });
 });

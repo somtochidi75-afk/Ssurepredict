@@ -2555,6 +2555,73 @@ export interface AccumulatorSlipResult {
   generatedAt: string;
 }
 
+export function isCombinedOutcomeSelection(
+  sel: {
+    id?: string;
+    market?: string;
+    marketLabel?: string;
+    selectionKey?: string;
+    selectionLabel?: string;
+    shortPick?: string;
+    isCombo?: boolean;
+    isBetBuilder?: boolean;
+    composite?: boolean;
+  },
+  match?: { homeTeam?: string; awayTeam?: string }
+): boolean {
+  if (!sel) return true;
+  if (sel.isCombo || sel.isBetBuilder || sel.composite) return true;
+
+  const marketUpper = String(sel.market || '').toUpperCase();
+  if (
+    marketUpper === 'COMBO' ||
+    marketUpper.includes('COMBO') ||
+    marketUpper.includes('BUILDER') ||
+    marketUpper.includes('SAME_GAME') ||
+    marketUpper.includes('MULTI_MARKET')
+  ) {
+    return true;
+  }
+
+  const keyUpper = String(sel.selectionKey || '').toUpperCase();
+  const idUpper = String(sel.id || '').toUpperCase();
+  const compositeKeyRe =
+    /(?:^|:|_)(?:1X2GG|DCOU|DCOU15|COMBO|BET_BUILDER|SAME_GAME|WIN_BTTS|WIN_OU|DRAW_BTTS|BTTS_RESULT|1_GG|1_NG|2_GG|2_NG|X_GG|X_NG|1X_O\d|X2_O\d|12_O\d|1X_U\d|X2_U\d|12_U\d)(?:$|:|_)/;
+  if (compositeKeyRe.test(keyUpper) || compositeKeyRe.test(idUpper)) {
+    return true;
+  }
+
+  const stripTeamNames = (text: string): string => {
+    let cleaned = text;
+    if (match?.homeTeam && match.homeTeam.length >= 2) {
+      cleaned = cleaned.split(match.homeTeam).join(' ');
+    }
+    if (match?.awayTeam && match.awayTeam.length >= 2) {
+      cleaned = cleaned.split(match.awayTeam).join(' ');
+    }
+    return cleaned;
+  };
+
+  const hasJoinedText = (raw: string, stripTeams: boolean): boolean => {
+    if (!raw) return false;
+    const text = stripTeams ? stripTeamNames(raw) : raw;
+    if (text.includes('&')) return true;
+    if (/\band\b/i.test(text)) return true;
+    // Block outcome-joining '+' (e.g. "Home + Over 1.5", "1+O1.5", "Win+BTTS")
+    // without falsely blocking signed handicaps like "(+1)" or "(+0.5)".
+    if (/\s\+\s/.test(text) || /\+\s*[A-Za-z]/.test(text) || /[A-Za-z]\s*\+/.test(text)) {
+      return true;
+    }
+    return false;
+  };
+
+  if (hasJoinedText(String(sel.marketLabel || ''), false)) return true;
+  if (hasJoinedText(String(sel.shortPick || ''), true)) return true;
+  if (hasJoinedText(String(sel.selectionLabel || ''), true)) return true;
+
+  return false;
+}
+
 export function buildTargetOddsSlip(
   matches: NormalizedMatch[],
   lagosToday: string,
@@ -2569,12 +2636,16 @@ export function buildTargetOddsSlip(
   const excludedMatches = new Set(req.excludedMatchIds || []);
   const excludedSelections = new Set(req.excludedSelectionIds || []);
 
+  const seenSlipMatchIds = new Set<string>();
   const pool = matches.filter((m) => {
     if (m.status !== 'LIVE' && m.status !== 'UPCOMING') return false;
     if (targetDate && m.date !== targetDate) return false;
     if (!matchesCompetitionFilter(m, compFilter)) return false;
     if (excludedMatches.has(m.id)) return false;
-    return Boolean(m.odds && m.odds.selections && m.odds.selections.length > 0);
+    if (seenSlipMatchIds.has(m.id)) return false;
+    if (!m.odds || !m.odds.selections || m.odds.selections.length === 0) return false;
+    seenSlipMatchIds.add(m.id);
+    return true;
   });
 
   type CandidateGroup = {
@@ -2586,7 +2657,9 @@ export function buildTargetOddsSlip(
   const targetLog = Math.log(targetOdds);
 
   for (const m of pool) {
-    const sels = (m.odds?.selections || []).filter((s) => !excludedSelections.has(s.id));
+    const sels = (m.odds?.selections || []).filter(
+      (s) => !excludedSelections.has(s.id) && !isCombinedOutcomeSelection(s, m)
+    );
     let filtered: OddsSelection[];
 
     if (riskMode === 'safe') {
@@ -3053,83 +3126,10 @@ export function expandMatchTicketMarkets(
   pushSelection(`${match.id}:GGNG:YES`, 'GG_NG', 'GG/NG', 'GG', 'GG (Both Teams Score)', 'GG', null, impGG, modGG, ouProvider);
   pushSelection(`${match.id}:GGNG:NO`, 'GG_NG', 'GG/NG', 'NG', 'NG (Clean Sheet)', 'NG', null, 100 - impGG, 100 - modGG, ouProvider);
 
-  // 7. Double Chance & Over/Under 1.5
-  pushSelection(
-    `${match.id}:DCOU15:1X`,
-    'COMBO',
-    'Double Chance & Over/Under 1.5',
-    '1X_O15',
-    `1X & Over 1.5 Goals`,
-    '1X & O1.5',
-    1.5,
-    calcImpliedGridProb((fh, fa) => (fh >= fa && fh + fa >= 2 ? 1 : 0)),
-    calcGridProb((fh, fa) => (fh >= fa && fh + fa >= 2 ? 1 : 0)),
-    ouProvider
-  );
-  pushSelection(
-    `${match.id}:DCOU15:X2`,
-    'COMBO',
-    'Double Chance & Over/Under 1.5',
-    'X2_O15',
-    `X2 & Over 1.5 Goals`,
-    'X2 & O1.5',
-    1.5,
-    calcImpliedGridProb((fh, fa) => (fa >= fh && fh + fa >= 2 ? 1 : 0)),
-    calcGridProb((fh, fa) => (fa >= fh && fh + fa >= 2 ? 1 : 0)),
-    ouProvider
-  );
-  pushSelection(
-    `${match.id}:DCOU15:12`,
-    'COMBO',
-    'Double Chance & Over/Under 1.5',
-    '12_O15',
-    `12 & Over 1.5 Goals`,
-    '12 & O1.5',
-    1.5,
-    calcImpliedGridProb((fh, fa) => (fh !== fa && fh + fa >= 2 ? 1 : 0)),
-    calcGridProb((fh, fa) => (fh !== fa && fh + fa >= 2 ? 1 : 0)),
-    ouProvider
-  );
+  // Combined/joined bet-builder markets (e.g. Double Chance & Over/Under, 1X2 & GG/NG) are
+  // strictly disallowed: every ticket leg must represent ONE standalone outcome.
 
-  // 8. 1X2 & GG/NG
-  pushSelection(
-    `${match.id}:1X2GG:1_GG`,
-    'COMBO',
-    '1X2 & GG/NG',
-    '1_GG',
-    `${match.homeTeam} Win & GG`,
-    '1 & GG',
-    null,
-    calcImpliedGridProb((fh, fa) => (fh > fa && fh >= 1 && fa >= 1 ? 1 : 0)),
-    calcGridProb((fh, fa) => (fh > fa && fh >= 1 && fa >= 1 ? 1 : 0)),
-    ouProvider
-  );
-  pushSelection(
-    `${match.id}:1X2GG:1_NG`,
-    'COMBO',
-    '1X2 & GG/NG',
-    '1_NG',
-    `${match.homeTeam} Win & NG`,
-    '1 & NG',
-    null,
-    calcImpliedGridProb((fh, fa) => (fh > fa && fa === 0 ? 1 : 0)),
-    calcGridProb((fh, fa) => (fh > fa && fa === 0 ? 1 : 0)),
-    ouProvider
-  );
-  pushSelection(
-    `${match.id}:1X2GG:2_GG`,
-    'COMBO',
-    '1X2 & GG/NG',
-    '2_GG',
-    `${match.awayTeam} Win & GG`,
-    '2 & GG',
-    null,
-    calcImpliedGridProb((fh, fa) => (fa > fh && fh >= 1 && fa >= 1 ? 1 : 0)),
-    calcGridProb((fh, fa) => (fa > fh && fh >= 1 && fa >= 1 ? 1 : 0)),
-    ouProvider
-  );
-
-  // 9. 1st Half Corners (strictly when verified historical corner stats exist for the clubs)
+  // 7. 1st Half Corners (strictly when verified historical corner stats exist for the clubs)
   if (report.cornersAnalysis.available && report.cornersAnalysis.expectedTotalCorners !== null) {
     const exp1HCorners = clamp(report.cornersAnalysis.expectedTotalCorners * 0.47, 2.2, 7.5);
     let pOver35 = 0;
@@ -3246,11 +3246,14 @@ export function buildGameTicket(
   const excludedMatches = new Set(req.excludedMatchIds || []);
   const excludedSelections = new Set(req.excludedSelectionIds || []);
 
+  const seenPoolMatchIds = new Set<string>();
   const pool = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
     if (targetDate && match.date !== targetDate) return false;
     if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
+    if (seenPoolMatchIds.has(match.id)) return false;
+    seenPoolMatchIds.add(match.id);
     return true;
   });
 
@@ -3294,15 +3297,16 @@ export function buildGameTicket(
   let maxAvailableLegProbInPool = 0;
 
   for (const { match, selections } of pool) {
-    for (const s of selections) {
+    const standaloneSelections = selections.filter((s) => !isCombinedOutcomeSelection(s, match));
+    for (const s of standaloneSelections) {
       if (!excludedSelections.has(s.id) && s.decimalOdds >= 1.03 && s.estimatedProb > maxAvailableLegProbInPool) {
         maxAvailableLegProbInPool = s.estimatedProb;
       }
     }
 
-    // In auto-surest mode, consider all valid selections ranked from highest probability downward.
+    // In auto-surest mode, consider all valid standalone selections ranked from highest probability downward.
     // In other modes, strictly enforce s.estimatedProb >= targetSuccessRate.
-    const filtered = selections.filter(
+    const filtered = standaloneSelections.filter(
       (s) =>
         !excludedSelections.has(s.id) &&
         s.decimalOdds >= 1.03 &&
