@@ -5,8 +5,10 @@ import {
   buildGameTicket,
   expandMatchTicketMarkets,
   generateMatchAnalysis,
+  getUpcomingWeekDays,
   normalizeScheduleScope,
   parseCompetitionFilter,
+  resolveScheduleScopeTargetDate,
   type EspnSummaryEnrichment,
   type NormalizedMatch,
   type OddsSelection,
@@ -922,5 +924,60 @@ describe('multi-select competition filter & expanded league pool', () => {
     // Should prefer the two highest-probability legs (88% @ 1.40 * 85% @ 1.45 = 2.03x) over the single 48% @ 2.20 leg
     const pickedIds = ticket.legs.map((l) => l.selectionId).sort();
     assert.deepEqual(pickedIds, ['as-1:DC:1X', 'as-2:DC:1X']);
+  });
+
+  it('supports specific weekday aliases and YYYY-MM-DD date scopes with graceful zero-games results', () => {
+    // 2026-12-22 is a Tuesday
+    const tuesday = '2026-12-22';
+    const saturday = '2026-12-26';
+    const sunday = '2026-12-27';
+
+    const week = getUpcomingWeekDays(tuesday, 7);
+    assert.equal(week.length, 7);
+    assert.equal(week[0].date, tuesday);
+    assert.equal(week[0].weekdayShort, 'Tue');
+    assert.equal(week[4].date, saturday);
+    assert.equal(week[4].weekdayShort, 'Sat');
+    assert.equal(week[6].date, '2026-12-28');
+
+    assert.equal(normalizeScheduleScope('sat', tuesday), saturday);
+    assert.equal(normalizeScheduleScope('Saturday', tuesday), saturday);
+    assert.equal(normalizeScheduleScope(saturday, tuesday), saturday);
+    assert.equal(resolveScheduleScopeTargetDate('today', tuesday), tuesday);
+    assert.equal(resolveScheduleScopeTargetDate('tomorrow', tuesday), '2026-12-23');
+    assert.equal(resolveScheduleScopeTargetDate('all', tuesday), null);
+    assert.equal(resolveScheduleScopeTargetDate(saturday, tuesday), saturday);
+
+    const pool = [
+      { match: makeMatch('wd-tue', tuesday, 'eng.1'), selections: makeSelections('wd-tue') },
+      { match: makeMatch('wd-sat1', saturday, 'eng.1'), selections: makeSelections('wd-sat1') },
+      { match: makeMatch('wd-sat2', saturday, 'esp.1'), selections: makeSelections('wd-sat2') },
+    ];
+
+    const satTicket = buildGameTicket(pool, tuesday, {
+      ticketMode: 'auto-surest',
+      targetOdds: 1.5,
+      minSuccessRate: 0,
+      scheduleScope: 'sat',
+      competition: 'ALL',
+    });
+    assert.equal(satTicket.scheduleScope, saturday);
+    assert.equal(satTicket.availableMatchesCount, 2);
+    assert.ok(satTicket.legs.length >= 1);
+    assert.ok(satTicket.legs.every((l) => l.date === saturday));
+
+    // Empty Sunday returns zero-games ticket cleanly without throwing
+    const sunTicket = buildGameTicket(pool, tuesday, {
+      ticketMode: 'auto-surest',
+      targetOdds: 2.0,
+      minSuccessRate: 0,
+      scheduleScope: sunday,
+      competition: 'ALL',
+    });
+    assert.equal(sunTicket.scheduleScope, sunday);
+    assert.equal(sunTicket.legs.length, 0);
+    assert.equal(sunTicket.availableMatchesCount, 0);
+    assert.equal(sunTicket.canSwitchToAllGames, true);
+    assert.ok(sunTicket.note && sunTicket.note.includes('Sun, Dec 27'));
   });
 });

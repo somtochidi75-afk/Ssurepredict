@@ -2369,21 +2369,131 @@ export function matchesCompetitionFilter(
   });
 }
 
-export type ScheduleScope = 'today' | 'tomorrow' | 'all';
+export type ScheduleScope = 'today' | 'tomorrow' | 'all' | string;
 
-export function normalizeScheduleScope(raw?: unknown): ScheduleScope {
+const ISO_DATE_SCOPE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const WEEKDAY_SHORT_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const WEEKDAY_LONG_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'] as const;
+const MONTH_SHORT_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const WEEKDAY_ALIAS_MAP: Record<string, number> = {
+  sun: 0,
+  sunday: 0,
+  mon: 1,
+  monday: 1,
+  tue: 2,
+  tues: 2,
+  tuesday: 2,
+  wed: 3,
+  wednesday: 3,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  thursday: 4,
+  fri: 5,
+  friday: 5,
+  sat: 6,
+  saturday: 6,
+};
+
+function addDaysUtc(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function getNextCalendarDateStr(dateStr: string): string {
+  return addDaysUtc(dateStr, 1);
+}
+
+export interface UpcomingWeekDayOption {
+  date: string;
+  weekdayShort: string;
+  weekdayLong: string;
+  dayNum: number;
+  monthShort: string;
+  offset: number;
+  label: string;
+}
+
+export function getUpcomingWeekDays(lagosToday: string, count = 7): UpcomingWeekDayOption[] {
+  const safeStart = ISO_DATE_SCOPE_REGEX.test(lagosToday)
+    ? lagosToday
+    : new Date().toISOString().slice(0, 10);
+  const days: UpcomingWeekDayOption[] = [];
+  for (let offset = 0; offset < count; offset++) {
+    const date = addDaysUtc(safeStart, offset);
+    const d = new Date(`${date}T00:00:00Z`);
+    const weekdayShort = WEEKDAY_SHORT_NAMES[d.getUTCDay()];
+    const weekdayLong = WEEKDAY_LONG_NAMES[d.getUTCDay()];
+    const monthShort = MONTH_SHORT_NAMES[d.getUTCMonth()];
+    const dayNum = d.getUTCDate();
+    days.push({
+      date,
+      weekdayShort,
+      weekdayLong,
+      dayNum,
+      monthShort,
+      offset,
+      label: `${weekdayShort} ${dayNum}`,
+    });
+  }
+  return days;
+}
+
+export function normalizeScheduleScope(raw?: unknown, referenceToday?: string): ScheduleScope {
   const value = String(raw ?? '').trim().toLowerCase();
   if (value === 'today') return 'today';
   if (value === 'tomorrow') return 'tomorrow';
   if (value === 'upcoming' || value === 'all') return 'all';
+  if (ISO_DATE_SCOPE_REGEX.test(value)) return value;
+  const weekdayIdx = WEEKDAY_ALIAS_MAP[value];
+  if (weekdayIdx !== undefined) {
+    const base = referenceToday && ISO_DATE_SCOPE_REGEX.test(referenceToday)
+      ? referenceToday
+      : new Date().toISOString().slice(0, 10);
+    const baseDate = new Date(`${base}T00:00:00Z`);
+    if (!Number.isNaN(baseDate.getTime())) {
+      const diff = (weekdayIdx - baseDate.getUTCDay() + 7) % 7;
+      return addDaysUtc(base, diff);
+    }
+  }
   return 'all';
 }
 
-function getNextCalendarDateStr(dateStr: string): string {
-  const d = new Date(`${dateStr}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return dateStr;
-  d.setUTCDate(d.getUTCDate() + 1);
-  return d.toISOString().slice(0, 10);
+export function resolveScheduleScopeTargetDate(scope: ScheduleScope, lagosToday: string): string | null {
+  if (scope === 'today') return lagosToday;
+  if (scope === 'tomorrow') return getNextCalendarDateStr(lagosToday);
+  if (ISO_DATE_SCOPE_REGEX.test(scope)) return scope;
+  return null;
+}
+
+export function formatScheduleScopeLabel(scope: ScheduleScope): string {
+  if (scope === 'today') return "Today's Games";
+  if (scope === 'tomorrow') return "Tomorrow's Games";
+  if (scope === 'all') return 'Upcoming Games';
+  if (ISO_DATE_SCOPE_REGEX.test(scope)) {
+    const d = new Date(`${scope}T00:00:00Z`);
+    if (!Number.isNaN(d.getTime())) {
+      return `${WEEKDAY_SHORT_NAMES[d.getUTCDay()]}, ${MONTH_SHORT_NAMES[d.getUTCMonth()]} ${d.getUTCDate()}`;
+    }
+    return scope;
+  }
+  return 'Upcoming Games';
+}
+
+function getScopeNotePhrase(scope: ScheduleScope): string {
+  if (scope === 'today') return "today's ";
+  if (scope === 'tomorrow') return "tomorrow's ";
+  if (ISO_DATE_SCOPE_REGEX.test(scope)) return `${formatScheduleScopeLabel(scope)} `;
+  return '';
+}
+
+function getScopeForPhrase(scope: ScheduleScope): string {
+  if (scope === 'today') return " for today's games";
+  if (scope === 'tomorrow') return " for tomorrow's games";
+  if (ISO_DATE_SCOPE_REGEX.test(scope)) return ` for ${formatScheduleScopeLabel(scope)}`;
+  return '';
 }
 
 export interface AccumulatorSlipRequest {
@@ -2451,8 +2561,8 @@ export function buildTargetOddsSlip(
   req: AccumulatorSlipRequest
 ): AccumulatorSlipResult {
   const targetOdds = clamp(Number(req.targetOdds) || 2.0, 1.05, 5000);
-  const scheduleScope = normalizeScheduleScope(req.scheduleScope);
-  const lagosTomorrow = getNextCalendarDateStr(lagosToday);
+  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday);
+  const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
   const riskMode = req.riskMode === 'balanced' ? 'balanced' : 'safe';
   const reduceRisk = Boolean(req.reduceRiskMoreSafeLegs);
   const compFilter = parseCompetitionFilter(req.competition, req.competitions);
@@ -2461,8 +2571,7 @@ export function buildTargetOddsSlip(
 
   const pool = matches.filter((m) => {
     if (m.status !== 'LIVE' && m.status !== 'UPCOMING') return false;
-    if (scheduleScope === 'today' && m.date !== lagosToday) return false;
-    if (scheduleScope === 'tomorrow' && m.date !== lagosTomorrow) return false;
+    if (targetDate && m.date !== targetDate) return false;
     if (!matchesCompetitionFilter(m, compFilter)) return false;
     if (excludedMatches.has(m.id)) return false;
     return Boolean(m.odds && m.odds.selections && m.odds.selections.length > 0);
@@ -2540,7 +2649,7 @@ export function buildTargetOddsSlip(
       qualifyingPoolMatches: 0,
       note:
         pool.length === 0
-          ? `No ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}fixtures currently have live or pre-match bookmaker odds available.`
+          ? `No ${getScopeNotePhrase(scheduleScope)}fixtures currently have live or pre-match bookmaker odds available.`
           : `Found ${pool.length} fixtures with odds, but none met the ${riskMode === 'safe' ? '70%–100% Safe' : 'Balanced'} criteria. Try switching to All Available Games or Balanced Risk mode.`,
       legs: [],
       generatedAt: new Date().toISOString(),
@@ -2677,7 +2786,7 @@ export function buildTargetOddsSlip(
   let note: string | null = null;
   if (!targetAchieved) {
     if (finalTotalOdds < targetOdds) {
-      note = `All ${candidates.length} qualifying ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}fixtures reached ${finalTotalOdds.toFixed(2)} combined odds under ${riskMode === 'safe' ? '70%–100% Safe' : 'Balanced'} mode. Switch to All Available Games or Balanced Risk to reach higher targets.`;
+      note = `All ${candidates.length} qualifying ${getScopeNotePhrase(scheduleScope)}fixtures reached ${finalTotalOdds.toFixed(2)} combined odds under ${riskMode === 'safe' ? '70%–100% Safe' : 'Balanced'} mode. Switch to All Available Games or Balanced Risk to reach higher targets.`;
     } else {
       note = `Closest available odds match from the live feed is ${finalTotalOdds.toFixed(2)} across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;
     }
@@ -3130,8 +3239,8 @@ export function buildGameTicket(
     ? 0
     : clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
   const minSuccessRate = targetSuccessRate;
-  const scheduleScope = normalizeScheduleScope(req.scheduleScope);
-  const lagosTomorrow = getNextCalendarDateStr(lagosToday);
+  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday);
+  const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
   const compFilter = parseCompetitionFilter(req.competition, req.competitions);
   const variationSeed = Math.max(0, Math.floor(Number(req.variationSeed) || 0));
   const excludedMatches = new Set(req.excludedMatchIds || []);
@@ -3139,8 +3248,7 @@ export function buildGameTicket(
 
   const pool = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
-    if (scheduleScope === 'today' && match.date !== lagosToday) return false;
-    if (scheduleScope === 'tomorrow' && match.date !== lagosTomorrow) return false;
+    if (targetDate && match.date !== targetDate) return false;
     if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
     return true;
@@ -3155,14 +3263,12 @@ export function buildGameTicket(
 
   const unfilteredCompPoolCount = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
-    if (scheduleScope === 'today' && match.date !== lagosToday) return false;
-    if (scheduleScope === 'tomorrow' && match.date !== lagosTomorrow) return false;
+    if (targetDate && match.date !== targetDate) return false;
     if (excludedMatches.has(match.id)) return false;
     return true;
   }).length;
 
-  const canSwitchToAllGames =
-    (scheduleScope === 'today' || scheduleScope === 'tomorrow') && allScopePoolCount > pool.length;
+  const canSwitchToAllGames = scheduleScope !== 'all' && allScopePoolCount > pool.length;
   const canLoosenCompetition = compFilter !== null && unfilteredCompPoolCount > pool.length;
 
   const favorSafeMarkets = isAutoSurest || targetSuccessRate >= 70;
@@ -3318,10 +3424,10 @@ export function buildGameTicket(
       qualifyingMatchesCount: 0,
       note:
         pool.length === 0
-          ? `No ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}fixtures currently have live odds available${compFilter ? (compFilter.length === 1 ? ' in this competition' : ' in the selected competitions') : ''}.`
+          ? `No ${getScopeNotePhrase(scheduleScope)}fixtures currently have live odds available${compFilter ? (compFilter.length === 1 ? ' in this competition' : ' in the selected competitions') : ''}.`
           : isAutoSurest
-            ? `No qualifying selections matched your current filters${scheduleScope === 'today' ? " for today's games" : scheduleScope === 'tomorrow' ? " for tomorrow's games" : ''}. Switch to Upcoming Games or widen your competitions.`
-            : `No fixtures matched your ${targetSuccessRate}%+ ${modeLabel} filter${scheduleScope === 'today' ? " for today's games" : scheduleScope === 'tomorrow' ? " for tomorrow's games" : ''}. Lower the target rate to ${fallbackRate}% or widen your game filter below.`,
+            ? `No qualifying selections matched your current filters${getScopeForPhrase(scheduleScope)}. Switch to Upcoming Games or widen your competitions.`
+            : `No fixtures matched your ${targetSuccessRate}%+ ${modeLabel} filter${getScopeForPhrase(scheduleScope)}. Lower the target rate to ${fallbackRate}% or widen your game filter below.`,
       legs: [],
     };
   }
@@ -3599,7 +3705,7 @@ export function buildGameTicket(
   let note: string | null = null;
   if (isAutoSurest && !targetAchieved) {
     if (actualCombinedOdds < targetOdds) {
-      note = `Picked the surest available outcomes${scheduleScope === 'today' ? " for today's games" : scheduleScope === 'tomorrow' ? " for tomorrow's games" : ''}, reaching ${actualCombinedOdds.toFixed(2)}x odds (${estimatedTicketSuccessPct}% est. combined). Switch to Upcoming Games or lower target odds to match closely.`;
+      note = `Picked the surest available outcomes${getScopeForPhrase(scheduleScope)}, reaching ${actualCombinedOdds.toFixed(2)}x odds (${estimatedTicketSuccessPct}% est. combined). Switch to Upcoming Games or lower target odds to match closely.`;
     } else {
       note = `Closest surest ticket to ${targetOdds.toFixed(2)}x is ${actualCombinedOdds.toFixed(2)}x across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;
     }
@@ -3612,7 +3718,7 @@ export function buildGameTicket(
       if (best.legs.length < candidates.length) {
         note = `To preserve ${estimatedTicketSuccessPct}% estimated combined success across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}, total odds stopped at ${actualCombinedOdds.toFixed(2)}x instead of ${targetOdds.toFixed(2)}x. Lower the Target Success Rate or Switch to All Upcoming Games to stack more legs.`;
       } else {
-        note = `All ${candidates.length} qualifying ${scheduleScope === 'today' ? "today's " : scheduleScope === 'tomorrow' ? "tomorrow's " : ''}games at ${targetSuccessRate}%+ combined to ${actualCombinedOdds.toFixed(2)}x odds. Switch to All Upcoming Games or lower the Target Success Rate to reach ${targetOdds.toFixed(2)}x.`;
+        note = `All ${candidates.length} qualifying ${getScopeNotePhrase(scheduleScope)}games at ${targetSuccessRate}%+ combined to ${actualCombinedOdds.toFixed(2)}x odds. Switch to All Upcoming Games or lower the Target Success Rate to reach ${targetOdds.toFixed(2)}x.`;
       }
     } else {
       note = `Closest ticket match from live odds is ${actualCombinedOdds.toFixed(2)}x across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;

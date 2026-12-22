@@ -11,10 +11,12 @@ import {
   expandMatchTicketMarkets,
   extractAutoSummary,
   generateMatchAnalysis,
+  getUpcomingWeekDays,
   matchesCompetitionFilter,
   normalizeScheduleScope,
   normalizeTeamKey,
   parseCompetitionFilter,
+  resolveScheduleScopeTargetDate,
   type AccumulatorSlipRequest,
   type AnalyticsIndex,
   type EspnSummaryEnrichment,
@@ -2142,17 +2144,24 @@ app.get('/api/matches', async (req, res) => {
   const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
   const errors: string[] = [];
 
+  const requestedScopeDate =
+    typeof scope === 'string' && scope && !['live', 'today', 'tomorrow', 'upcoming', 'finished', 'all'].includes(scope.toLowerCase())
+      ? resolveScheduleScopeTargetDate(normalizeScheduleScope(scope, lagosToday), lagosToday)
+      : null;
+
   // On-demand fetch if user requests a specific date not yet in fetchedDateWindows
-  if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && !centralDatabase.fetchedDateWindows.has(date)) {
-    const prevUtc = addDaysToDateStr(date, -1);
+  const fetchCandidateDate =
+    typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : requestedScopeDate;
+  if (fetchCandidateDate && /^\d{4}-\d{2}-\d{2}$/.test(fetchCandidateDate) && !centralDatabase.fetchedDateWindows.has(fetchCandidateDate)) {
+    const prevUtc = addDaysToDateStr(fetchCandidateDate, -1);
     const [rPrev, rExact] = await Promise.all([
       fetchEspnScorepanelForDate(prevUtc),
-      fetchEspnScorepanelForDate(date),
+      fetchEspnScorepanelForDate(fetchCandidateDate),
     ]);
     if (rExact.error) errors.push(rExact.error);
     if (rPrev.error) errors.push(rPrev.error);
 
-    centralDatabase.fetchedDateWindows.add(date);
+    centralDatabase.fetchedDateWindows.add(fetchCandidateDate);
     const merged = [...rPrev.matches, ...rExact.matches];
     if (merged.length > 0) {
       centralDatabase.matches = upsertMatches(centralDatabase.matches, merged, lagosToday);
@@ -2162,7 +2171,7 @@ app.get('/api/matches', async (req, res) => {
 
   let result = centralDatabase.matches;
 
-  // Scope shortcuts: live | today | tomorrow | upcoming | finished | all
+  // Scope shortcuts: live | today | tomorrow | upcoming | finished | all | YYYY-MM-DD | mon..sun
   if (scope === 'live') {
     result = result.filter((m) => m.status === 'LIVE');
   } else if (scope === 'today') {
@@ -2173,6 +2182,8 @@ app.get('/api/matches', async (req, res) => {
     result = result.filter((m) => m.status === 'UPCOMING');
   } else if (scope === 'finished') {
     result = result.filter((m) => m.status === 'FINISHED');
+  } else if (requestedScopeDate) {
+    result = result.filter((m) => m.date === requestedScopeDate);
   }
 
   const compFilter = parseCompetitionFilter(competition, req.query.competitions);
@@ -2197,6 +2208,15 @@ app.get('/api/matches', async (req, res) => {
     };
   });
 
+  const dayCounts: Record<string, number> = {};
+  for (const m of centralDatabase.matches) {
+    if (m.date) dayCounts[m.date] = (dayCounts[m.date] || 0) + 1;
+  }
+  const weekDays = getUpcomingWeekDays(lagosToday, 7).map((d) => ({
+    ...d,
+    count: dayCounts[d.date] || 0,
+  }));
+
   res.json({
     matches: enrichedMatches,
     total: enrichedMatches.length,
@@ -2209,14 +2229,16 @@ app.get('/api/matches', async (req, res) => {
       finished: centralDatabase.matches.filter((m) => m.status === 'FINISHED').length,
       postponed: centralDatabase.matches.filter((m) => m.status === 'POSTPONED').length,
     },
+    dayCounts,
+    weekDays,
     timezone: DISPLAY_TIMEZONE,
     lagosToday,
     lagosTomorrow,
     errors,
     message:
       enrichedMatches.length === 0
-        ? typeof date === 'string' && date
-          ? `No fixtures or matches were returned by the authorized provider for ${date} (${DISPLAY_TIMEZONE}).`
+        ? (typeof date === 'string' && date) || requestedScopeDate
+          ? `No fixtures or matches were returned by the authorized provider for ${date || requestedScopeDate} (${DISPLAY_TIMEZONE}).`
           : 'No matches match the selected filters.'
         : null,
     lastUpdated: centralDatabase.lastLiveRefresh || centralDatabase.lastGlobalSync || new Date().toISOString(),
@@ -2365,15 +2387,14 @@ function getCalibratedMatchesWithOdds(): NormalizedMatch[] {
 app.get('/api/odds/markets', (req, res) => {
   const lagosToday = getLagosTodayStr();
   const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
-  const scope = normalizeScheduleScope(req.query.scope);
+  const scope = normalizeScheduleScope(req.query.scope, lagosToday);
+  const targetDate = resolveScheduleScopeTargetDate(scope, lagosToday);
   const compFilter = parseCompetitionFilter(req.query.competition, req.query.competitions);
 
   const allOddsMatches = getCalibratedMatchesWithOdds();
   let filtered = allOddsMatches;
-  if (scope === 'today') {
-    filtered = filtered.filter((m) => m.date === lagosToday);
-  } else if (scope === 'tomorrow') {
-    filtered = filtered.filter((m) => m.date === lagosTomorrow);
+  if (targetDate) {
+    filtered = filtered.filter((m) => m.date === targetDate);
   }
   if (compFilter) {
     filtered = filtered.filter((m) => matchesCompetitionFilter(m, compFilter));
@@ -2381,13 +2402,18 @@ app.get('/api/odds/markets', (req, res) => {
 
   const providers = Array.from(new Set(allOddsMatches.map((m) => m.odds?.provider).filter(Boolean)));
   const competitionsMap = new Map<string, { id: string; name: string; count: number }>();
+  const dayCounts: Record<string, number> = {};
   for (const m of allOddsMatches) {
-    if (scope === 'today' && m.date !== lagosToday) continue;
-    if (scope === 'tomorrow' && m.date !== lagosTomorrow) continue;
+    if (m.date) dayCounts[m.date] = (dayCounts[m.date] || 0) + 1;
+    if (targetDate && m.date !== targetDate) continue;
     const cur = competitionsMap.get(m.competitionId);
     if (cur) cur.count += 1;
     else competitionsMap.set(m.competitionId, { id: m.competitionId, name: m.competition, count: 1 });
   }
+  const weekDays = getUpcomingWeekDays(lagosToday, 7).map((d) => ({
+    ...d,
+    count: dayCounts[d.date] || 0,
+  }));
 
   res.json({
     matches: filtered.slice(0, 120).map((m) => {
@@ -2404,6 +2430,8 @@ app.get('/api/odds/markets', (req, res) => {
       live: allOddsMatches.filter((m) => m.status === 'LIVE').length,
       all: allOddsMatches.length,
     },
+    dayCounts,
+    weekDays,
     competitions: Array.from(competitionsMap.values()).sort((a, b) => b.count - a.count),
     providers,
     timezone: DISPLAY_TIMEZONE,
@@ -2419,7 +2447,7 @@ app.post('/api/odds/build-slip', (req, res) => {
     const body = req.body || {};
     const request: AccumulatorSlipRequest = {
       targetOdds: Number(body.targetOdds) || 2.0,
-      scheduleScope: normalizeScheduleScope(body.scheduleScope),
+      scheduleScope: normalizeScheduleScope(body.scheduleScope, lagosToday),
       competition: Array.isArray(body.competition)
         ? body.competition.map(String)
         : typeof body.competition === 'string'
@@ -2444,11 +2472,11 @@ app.post('/api/odds/build-slip', (req, res) => {
 app.post('/api/odds/swap-leg', (req, res) => {
   try {
     const lagosToday = getLagosTodayStr();
-    const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
     const body = req.body || {};
     const matchId = String(body.matchId || '');
     const currentSelectionId = String(body.currentSelectionId || '');
-    const scheduleScope = normalizeScheduleScope(body.scheduleScope);
+    const scheduleScope = normalizeScheduleScope(body.scheduleScope, lagosToday);
+    const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
     const riskMode = body.riskMode === 'balanced' ? 'balanced' : 'safe';
     const compFilter = parseCompetitionFilter(body.competition, body.competitions);
     const excludedMatchIds = new Set<string>(
@@ -2469,8 +2497,7 @@ app.post('/api/odds/swap-leg', (req, res) => {
     const candidates: { match: NormalizedMatch; sel: OddsSelection; score: number }[] = [];
 
     for (const m of calibratedMatches) {
-      if (scheduleScope === 'today' && m.date !== lagosToday) continue;
-      if (scheduleScope === 'tomorrow' && m.date !== lagosTomorrow) continue;
+      if (targetDate && m.date !== targetDate) continue;
       if (!matchesCompetitionFilter(m, compFilter)) continue;
       if (excludedMatchIds.has(m.id)) continue;
 
@@ -2579,7 +2606,7 @@ app.post('/api/ticket/generate', (req, res) => {
       targetOdds: safeTargetOdds,
       minSuccessRate: requestedSuccessRate,
       targetSuccessRate: requestedSuccessRate,
-      scheduleScope: normalizeScheduleScope(body.scheduleScope),
+      scheduleScope: normalizeScheduleScope(body.scheduleScope, lagosToday),
       competition: Array.isArray(body.competition)
         ? body.competition.map(String)
         : typeof body.competition === 'string'
@@ -2608,7 +2635,6 @@ app.post('/api/ticket/generate', (req, res) => {
 app.post('/api/ticket/swap-leg', (req, res) => {
   try {
     const lagosToday = getLagosTodayStr();
-    const lagosTomorrow = addDaysToDateStr(lagosToday, 1);
     const body = req.body || {};
     const matchId = String(body.matchId || '');
     const currentSelectionId = String(body.currentSelectionId || '');
@@ -2623,7 +2649,8 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     const minSuccessRate = isAutoSurest
       ? 20
       : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
-    const scheduleScope = normalizeScheduleScope(body.scheduleScope);
+    const scheduleScope = normalizeScheduleScope(body.scheduleScope, lagosToday);
+    const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
     const compFilter = parseCompetitionFilter(body.competition, body.competitions);
     const excludedMatchIds = new Set<string>(
       Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : []
@@ -2637,8 +2664,7 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     const candidates: { match: NormalizedMatch; sel: OddsSelection; score: number }[] = [];
 
     for (const { match, selections } of expanded) {
-      if (scheduleScope === 'today' && match.date !== lagosToday) continue;
-      if (scheduleScope === 'tomorrow' && match.date !== lagosTomorrow) continue;
+      if (targetDate && match.date !== targetDate) continue;
       if (!matchesCompetitionFilter(match, compFilter)) continue;
       if (excludedMatchIds.has(match.id)) continue;
 

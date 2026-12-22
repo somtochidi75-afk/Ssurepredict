@@ -44,10 +44,71 @@ import CompetitionMultiSelect from './CompetitionMultiSelect';
 
 export type GeneratorMode = 'combined' | 'per-leg' | 'auto-surest';
 
+export type ScheduleWindowScope = 'today' | 'tomorrow' | 'all' | string;
+
+interface WeekDayOption {
+  date: string;
+  weekdayShort: string;
+  weekdayLong: string;
+  dayNum: number;
+  monthShort: string;
+  offset: number;
+  label: string;
+  count: number;
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+function formatWindowLabel(scope: string): string {
+  if (scope === 'today') return "Today's Games";
+  if (scope === 'tomorrow') return "Tomorrow's Games";
+  if (scope === 'all') return 'Upcoming Games';
+  if (ISO_DATE_RE.test(scope)) {
+    const d = new Date(`${scope}T00:00:00Z`);
+    if (!Number.isNaN(d.getTime())) {
+      return `${WEEKDAY_SHORT[d.getUTCDay()]}, ${MONTH_SHORT[d.getUTCMonth()]} ${d.getUTCDate()}`;
+    }
+    return scope;
+  }
+  return 'Upcoming Games';
+}
+
+function buildFallbackWeekDays(countsMap: Record<string, number>): WeekDayOption[] {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lagos',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const baseStr = formatter.format(new Date());
+  const days: WeekDayOption[] = [];
+  for (let offset = 0; offset < 7; offset++) {
+    const d = new Date(`${baseStr}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() + offset);
+    const date = d.toISOString().slice(0, 10);
+    const weekdayShort = WEEKDAY_SHORT[d.getUTCDay()];
+    const monthShort = MONTH_SHORT[d.getUTCMonth()];
+    const dayNum = d.getUTCDate();
+    days.push({
+      date,
+      weekdayShort,
+      weekdayLong: d.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' }),
+      dayNum,
+      monthShort,
+      offset,
+      label: `${weekdayShort} ${dayNum}`,
+      count: countsMap[date] || 0,
+    });
+  }
+  return days;
+}
+
 interface ModeState {
   targetOdds: string;
   rate: number;
-  scope: 'today' | 'tomorrow' | 'all';
+  scope: ScheduleWindowScope;
   competitions: string[];
   stake: string;
   variationSeed: number;
@@ -268,9 +329,11 @@ export default function TicketGeneratorSection({
   const [clearAllBusy, setClearAllBusy] = useState(false);
   const [clearAllBanner, setClearAllBanner] = useState<string | null>(null);
   const [windowCompetitionsByScope, setWindowCompetitionsByScope] = useState<
-    Partial<Record<'today' | 'tomorrow' | 'all', { id: string; name: string; count: number }[]>>
+    Record<string, { id: string; name: string; count: number }[]>
   >({});
   const [liveCounts, setLiveCounts] = useState<{ today: number; tomorrow: number; all: number } | null>(null);
+  const [dayCounts, setDayCounts] = useState<Record<string, number>>({});
+  const [weekDays, setWeekDays] = useState<WeekDayOption[]>([]);
 
   const displayCounts = liveCounts ?? {
     today: counts.today,
@@ -278,8 +341,13 @@ export default function TicketGeneratorSection({
     all: counts.all,
   };
 
+  const displayWeekDays = useMemo(
+    () => (weekDays.length > 0 ? weekDays : buildFallbackWeekDays(dayCounts)),
+    [weekDays, dayCounts]
+  );
+
   const fetchWindowMarkets = useCallback(
-    async (scope: 'today' | 'tomorrow' | 'all') => {
+    async (scope: ScheduleWindowScope) => {
       try {
         const data = await fetchJsonWithRetry(`/api/odds/markets?scope=${encodeURIComponent(scope)}`);
         if (data?.counts) {
@@ -288,6 +356,12 @@ export default function TicketGeneratorSection({
             tomorrow: Number(data.counts.tomorrow || 0),
             all: Number(data.counts.all || 0),
           });
+        }
+        if (data?.dayCounts && typeof data.dayCounts === 'object') {
+          setDayCounts(data.dayCounts);
+        }
+        if (Array.isArray(data?.weekDays) && data.weekDays.length > 0) {
+          setWeekDays(data.weekDays);
         }
         if (Array.isArray(data?.competitions)) {
           setWindowCompetitionsByScope((prev) => ({
@@ -394,7 +468,7 @@ export default function TicketGeneratorSection({
       overrides?: {
         targetOdds?: number | string;
         rate?: number;
-        scope?: 'today' | 'tomorrow' | 'all';
+        scope?: ScheduleWindowScope;
         competitions?: string[];
       }
     ) => {
@@ -722,12 +796,23 @@ export default function TicketGeneratorSection({
       handleGenerateForMode(mode, 0, [], { competitions: [] });
     };
 
+    const isSpecificDayScope = ISO_DATE_RE.test(state.scope);
+    const activeDayOption = isSpecificDayScope
+      ? displayWeekDays.find((d) => d.date === state.scope) || null
+      : null;
+    const isSelectedDayEmpty =
+      isSpecificDayScope &&
+      (activeDayOption ? activeDayOption.count === 0 : (dayCounts[state.scope] ?? 0) === 0) &&
+      Object.keys(dayCounts).length > 0;
+
     const isWindowShortage =
-      (state.scope === 'today' || state.scope === 'tomorrow') &&
-      state.ticket &&
-      (state.ticket.legs?.length === 0 ||
-        (!state.ticket.targetAchieved && Number(state.ticket.actualCombinedOdds) < Number(state.ticket.targetOdds)));
-    const activeWindowCompetitions = windowCompetitionsByScope[state.scope] ?? allCompetitions;
+      state.scope !== 'all' &&
+      (isSelectedDayEmpty ||
+        (state.ticket &&
+          (state.ticket.legs?.length === 0 ||
+            (!state.ticket.targetAchieved && Number(state.ticket.actualCombinedOdds) < Number(state.ticket.targetOdds)))));
+    const activeWindowCompetitions =
+      windowCompetitionsByScope[state.scope] ?? (isSpecificDayScope ? [] : allCompetitions);
 
     const settlement =
       state.ticket && Array.isArray(state.ticket.legs) && state.ticket.legs.length > 0
@@ -955,14 +1040,62 @@ export default function TicketGeneratorSection({
               </button>
             </div>
 
-            {/* Shortage Warning with One-Tap Switch Button */}
+            {/* Upcoming 7-Day Weekday Selector (mobile-safe horizontal scroll) */}
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5">
+                <span>Days of the Week (7-Day Window)</span>
+                <span className="font-mono text-zinc-400">
+                  {isSpecificDayScope ? formatWindowLabel(state.scope) : 'WAT'}
+                </span>
+              </div>
+              <div
+                role="group"
+                aria-label="Select Day of the Week"
+                className="flex gap-1.5 overflow-x-auto pb-1 max-w-full"
+              >
+                {displayWeekDays.map((day) => {
+                  const isSelected = state.scope === day.date;
+                  const activeDayClass = isAutoSurest
+                    ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-200 font-bold'
+                    : isPerLeg
+                      ? 'bg-indigo-500/20 border-indigo-400/70 text-indigo-200 font-bold'
+                      : 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200 font-bold';
+                  return (
+                    <button
+                      key={day.date}
+                      type="button"
+                      onClick={() => {
+                        patchState(mode, (prev) => ({ ...prev, scope: day.date, competitions: [] }));
+                        fetchWindowMarkets(day.date);
+                      }}
+                      title={`${day.weekdayLong}, ${day.monthShort} ${day.dayNum} (${day.count} games)`}
+                      className={`shrink-0 flex flex-col items-center justify-center min-w-[54px] px-2 py-1.5 rounded-lg border text-[11px] leading-tight transition whitespace-nowrap ${
+                        isSelected
+                          ? activeDayClass
+                          : day.count > 0
+                            ? 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:border-zinc-600 hover:text-white'
+                            : 'bg-zinc-950/60 border-zinc-900 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
+                      }`}
+                    >
+                      <span className="font-bold tracking-wide">{day.weekdayShort}</span>
+                      <span className="text-[10px] font-mono opacity-85">
+                        {day.dayNum} · {day.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Shortage / Zero-Games Warning with One-Tap Switch Button */}
             {isWindowShortage && (
               <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs space-y-2">
                 <div className="flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
                   <span>
-                    Not enough matches matching your criteria in{' '}
-                    {state.scope === 'tomorrow' ? "Tomorrow's Games" : "Today's Games"}. Switch to Upcoming Games.
+                    {isSelectedDayEmpty
+                      ? `No fixtures with odds are scheduled for ${formatWindowLabel(state.scope)} yet. Switch to Upcoming Games.`
+                      : `Not enough matches matching your criteria in ${formatWindowLabel(state.scope)}. Switch to Upcoming Games.`}
                   </span>
                 </div>
                 <button
@@ -1055,13 +1188,9 @@ export default function TicketGeneratorSection({
                   </div>
                   <p className="text-[11px] text-zinc-400">
                     {state.ticket
-                      ? `Generated ${new Date(state.ticket.generatedAt).toLocaleTimeString('en-GB')} WAT • ${
-                          state.ticket.scheduleScope === 'today'
-                            ? "Today's Matches"
-                            : state.ticket.scheduleScope === 'tomorrow'
-                              ? "Tomorrow's Matches"
-                              : 'Upcoming'
-                        }`
+                      ? `Generated ${new Date(state.ticket.generatedAt).toLocaleTimeString('en-GB')} WAT • ${formatWindowLabel(
+                          state.ticket.scheduleScope
+                        )}`
                       : 'Configured & Ready'}
                   </p>
                 </div>
@@ -1189,7 +1318,7 @@ export default function TicketGeneratorSection({
                         Lower Rate to {fallbackRate}%
                       </button>
                     )}
-                    {state.scope === 'today' && (
+                    {state.scope !== 'all' && (
                       <button
                         type="button"
                         onClick={handleSwitchAllGames}
@@ -1247,11 +1376,7 @@ export default function TicketGeneratorSection({
                       <div className="text-[10px] text-zinc-500 uppercase font-bold">Leg Count</div>
                       <div className="text-xl font-mono font-extrabold text-white mt-0.5">{state.ticket.legCount}</div>
                       <div className="text-[10px] text-zinc-500">
-                        {state.ticket.scheduleScope === 'today'
-                          ? "Today's Games"
-                          : state.ticket.scheduleScope === 'tomorrow'
-                            ? "Tomorrow's Games"
-                            : 'Upcoming Games'}
+                        {formatWindowLabel(state.ticket.scheduleScope)}
                       </div>
                     </div>
                   </div>
@@ -1299,7 +1424,7 @@ export default function TicketGeneratorSection({
                         <span>{state.ticket.note}</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-2 pl-6">
-                        {state.scope === 'today' && (
+                        {state.scope !== 'all' && (
                           <button
                             type="button"
                             onClick={handleSwitchAllGames}

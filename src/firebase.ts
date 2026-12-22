@@ -851,11 +851,11 @@ export async function saveUserTicket(ticket: any, userId: string): Promise<strin
       averageLegSuccessPct: Number(ticket.averageLegSuccessPct) || 0,
       minLegSuccessPct: ticket.minLegSuccessPct !== undefined ? Number(ticket.minLegSuccessPct) : null,
       scheduleScope:
-        ticket.scheduleScope === 'today'
-          ? 'today'
-          : ticket.scheduleScope === 'tomorrow'
-            ? 'tomorrow'
-            : 'all',
+        ticket.scheduleScope === 'today' ||
+        ticket.scheduleScope === 'tomorrow' ||
+        (typeof ticket.scheduleScope === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ticket.scheduleScope))
+          ? ticket.scheduleScope
+          : 'all',
       legCount: Number(ticket.legCount) || ticket.legs?.length || 0,
       legs: ticket.legs || [],
       createdAt: ticket.createdAt || new Date().toISOString(),
