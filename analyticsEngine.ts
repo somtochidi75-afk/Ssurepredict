@@ -3781,4 +3781,208 @@ export function buildGameTicket(
   };
 }
 
+export interface CorrectScoreOption {
+  score: string;
+  rawScore: string;
+  homeGoals: number;
+  awayGoals: number;
+  probabilityPct: number;
+  estimatedOdds: number;
+}
+
+export interface CorrectScorePredictionResult {
+  matchId: string;
+  homeTeam: string;
+  awayTeam: string;
+  competitionId: string;
+  competition: string;
+  date: string;
+  kickoff: string;
+  timezone: string;
+  status: MatchStatus;
+  minute: string | null;
+  homeScore: number | null;
+  awayScore: number | null;
+  homeLogo: string | null;
+  awayLogo: string | null;
+  mostLikely: CorrectScoreOption;
+  alternatives: CorrectScoreOption[];
+  expectedGoals: {
+    home: number;
+    away: number;
+    total: number;
+  };
+  scoringOutlook: string;
+  probabilities: {
+    homeWin: number;
+    draw: number;
+    awayWin: number;
+    bttsYes: number;
+    over15: number;
+    over25: number;
+  };
+  keyAbsences: {
+    impacted: boolean;
+    summaryNote: string | null;
+    home: KeyPlayerAbsence[];
+    away: KeyPlayerAbsence[];
+  };
+  oddsLabel: string;
+  whyThisScore: string[];
+  generatedAt: string;
+}
+
+export function buildCorrectScorePrediction(
+  match: NormalizedMatch,
+  report: FullMatchAnalysisReport
+): CorrectScorePredictionResult {
+  const expHome = round2(clamp(report.goalsAnalysis?.expectedHomeGoals ?? 1.25, 0.25, 4.5));
+  const expAway = round2(clamp(report.goalsAnalysis?.expectedAwayGoals ?? 1.05, 0.2, 4.5));
+  const expTotal = round2(expHome + expAway);
+
+  const rawTop = Array.isArray(report.probabilities?.topScorelines)
+    ? report.probabilities.topScorelines
+    : [];
+
+  // Recompute a full 0..6 x 0..6 Poisson grid so we always have 4+ distinct ranked exact scorelines
+  const grid: { h: number; a: number; prob: number }[] = [];
+  for (let h = 0; h <= 6; h++) {
+    const ph = poissonPmf(h, expHome);
+    for (let a = 0; a <= 6; a++) {
+      grid.push({ h, a, prob: ph * poissonPmf(a, expAway) * 100 });
+    }
+  }
+  grid.sort((x, y) => y.prob - x.prob);
+
+  const toOption = (h: number, a: number, probPct: number): CorrectScoreOption => {
+    const safePct = round1(clamp(probPct, 0.5, 65));
+    return {
+      score: `${h}–${a}`,
+      rawScore: `${h}-${a}`,
+      homeGoals: h,
+      awayGoals: a,
+      probabilityPct: safePct,
+      estimatedOdds: round2(100 / safePct),
+    };
+  };
+
+  const options: CorrectScoreOption[] = [];
+  const seenScores = new Set<string>();
+  for (const item of rawTop) {
+    const parts = String(item.score || '').split('-').map((n) => Number(n));
+    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+      const key = `${parts[0]}-${parts[1]}`;
+      if (!seenScores.has(key)) {
+        seenScores.add(key);
+        options.push(toOption(parts[0], parts[1], Number(item.probability) || 0));
+      }
+    }
+  }
+  for (const cell of grid) {
+    if (options.length >= 4) break;
+    const key = `${cell.h}-${cell.a}`;
+    if (!seenScores.has(key)) {
+      seenScores.add(key);
+      options.push(toOption(cell.h, cell.a, cell.prob));
+    }
+  }
+
+  options.sort((a, b) => b.probabilityPct - a.probabilityPct);
+  const mostLikely = options[0] || toOption(1, 1, 12.0);
+  const alternatives = options.slice(1, 4);
+
+  const diff = expHome - expAway;
+  let scoringOutlook: string;
+  if (expTotal >= 3.0) {
+    scoringOutlook =
+      diff >= 0.45
+        ? `Open, high-scoring game favoring ${match.homeTeam} (${expTotal.toFixed(1)} total xG).`
+        : diff <= -0.45
+          ? `Open, high-scoring game favoring ${match.awayTeam} (${expTotal.toFixed(1)} total xG).`
+          : `Lively, end-to-end game expected (${expTotal.toFixed(1)} total xG).`;
+  } else if (expTotal <= 2.15) {
+    scoringOutlook = `Tight, low-scoring battle expected (${expTotal.toFixed(1)} total xG).`;
+  } else if (diff >= 0.4) {
+    scoringOutlook = `Slight edge for ${match.homeTeam} to control the game (${expHome.toFixed(2)}–${expAway.toFixed(2)} xG).`;
+  } else if (diff <= -0.4) {
+    scoringOutlook = `Slight edge for ${match.awayTeam} away from home (${expHome.toFixed(2)}–${expAway.toFixed(2)} xG).`;
+  } else {
+    scoringOutlook = `Closely matched contest (${expHome.toFixed(2)}–${expAway.toFixed(2)} xG).`;
+  }
+
+  const keyAbsences = {
+    impacted: Boolean(report.keyPlayerAbsences?.impacted),
+    summaryNote: report.keyPlayerAbsences?.summaryNote || null,
+    home: report.keyPlayerAbsences?.home || [],
+    away: report.keyPlayerAbsences?.away || [],
+  };
+
+  // Plain-English "Why This Score?" summary (strictly max 6 concise lines)
+  const whyLines: string[] = [];
+  whyLines.push(
+    `Top pick: ${mostLikely.score} carries a ${mostLikely.probabilityPct}% chance based on projected goals (${expHome.toFixed(2)} for ${match.homeTeam}, ${expAway.toFixed(2)} for ${match.awayTeam}).`
+  );
+  if (alternatives.length > 0) {
+    whyLines.push(
+      `Close alternatives: ${alternatives.map((a) => `${a.score} (${a.probabilityPct}%)`).join(', ')}.`
+    );
+  }
+  if (report.h2hAnalysis?.meetingsCount > 0 && report.h2hAnalysis.avgTotalGoals !== null) {
+    whyLines.push(
+      `Head-to-head: ${report.h2hAnalysis.meetingsCount} recent meeting${report.h2hAnalysis.meetingsCount === 1 ? '' : 's'} averaged ${report.h2hAnalysis.avgTotalGoals} goals per game.`
+    );
+  } else if (report.formAndSplits?.homeFormString || report.formAndSplits?.awayFormString) {
+    whyLines.push(
+      `Recent pace: ${match.homeTeam} is expected to score ~${expHome.toFixed(1)} goals while ${match.awayTeam} projects ~${expAway.toFixed(1)}.`
+    );
+  }
+  if (keyAbsences.impacted && keyAbsences.summaryNote) {
+    whyLines.push(`Key absence: ${keyAbsences.summaryNote}`);
+  }
+  whyLines.push(
+    `Goal outlook: ${report.probabilities.bttsYes}% chance both teams score, and ${report.probabilities.over25}% chance of 3+ total goals.`
+  );
+  whyLines.push(
+    `Main risk: Exact scores swing easily on one late goal, penalty, or red card.`
+  );
+
+  return {
+    matchId: match.id,
+    homeTeam: match.homeTeam,
+    awayTeam: match.awayTeam,
+    competitionId: match.competitionId,
+    competition: match.competition,
+    date: match.date,
+    kickoff: match.kickoff,
+    timezone: match.timezone,
+    status: match.status,
+    minute: match.minute,
+    homeScore: match.homeScore,
+    awayScore: match.awayScore,
+    homeLogo: match.homeLogo,
+    awayLogo: match.awayLogo,
+    mostLikely,
+    alternatives,
+    expectedGoals: {
+      home: expHome,
+      away: expAway,
+      total: expTotal,
+    },
+    scoringOutlook,
+    probabilities: {
+      homeWin: report.probabilities.homeWin,
+      draw: report.probabilities.draw,
+      awayWin: report.probabilities.awayWin,
+      bttsYes: report.probabilities.bttsYes,
+      over15: report.probabilities.over15,
+      over25: report.probabilities.over25,
+    },
+    keyAbsences,
+    oddsLabel: 'Est. fair odds',
+    whyThisScore: whyLines.slice(0, 6),
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+
 

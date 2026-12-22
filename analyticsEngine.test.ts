@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAnalyticsIndex,
+  buildCorrectScorePrediction,
   buildGameTicket,
   expandMatchTicketMarkets,
   generateMatchAnalysis,
@@ -15,6 +16,10 @@ import {
   type OddsSelection,
 } from './analyticsEngine.ts';
 import { formatWhyProbabilityLines } from './src/utils/formatWhyProbability.ts';
+import {
+  filterAndRankMatches,
+  suggestLeagueSlugsForQuery,
+} from './src/utils/fuzzyMatchSearch.ts';
 
 function makeMatch(id: string, date: string, compId = 'eng.1'): NormalizedMatch {
   return {
@@ -1120,5 +1125,108 @@ describe('multi-select competition filter & expanded league pool', () => {
         );
       }
     }
+  });
+});
+
+describe('correct score fuzzy search & prediction engine', () => {
+  it('matches misspelled fixtures, club aliases, and league names accurately', () => {
+    const fixtures: NormalizedMatch[] = [
+      {
+        ...makeMatch('cs-0', '2026-12-26', 'eng.1'),
+        competition: 'English Premier League',
+        homeTeam: 'Newcastle United',
+        awayTeam: 'Manchester City',
+      },
+      {
+        ...makeMatch('cs-1', '2027-01-01', 'ksa.1'),
+        competition: 'Saudi Pro League',
+        homeTeam: 'Al Nassr',
+        awayTeam: 'Al Hilal',
+      },
+      {
+        ...makeMatch('cs-2', '2026-12-26', 'eng.1'),
+        competition: 'English Premier League',
+        homeTeam: 'Manchester United',
+        awayTeam: 'Liverpool',
+      },
+      {
+        ...makeMatch('cs-3', '2026-12-27', 'esp.1'),
+        competition: 'Spanish LALIGA',
+        homeTeam: 'Barcelona',
+        awayTeam: 'Real Madrid',
+      },
+    ];
+
+    const typoFixture = filterAndRankMatches(fixtures, 'alnasar vs alhihl');
+    assert.equal(typoFixture[0]?.id, 'cs-1');
+
+    const manU = filterAndRankMatches(fixtures, 'man u');
+    assert.equal(manU[0]?.id, 'cs-2');
+    assert.ok(!manU.some((m) => m.id === 'cs-0'), 'man u should not match Newcastle United vs Manchester City');
+
+    const barca = filterAndRankMatches(fixtures, 'barca');
+    assert.equal(barca[0]?.id, 'cs-3');
+
+    const saudiLeague = filterAndRankMatches(fixtures, 'saudi pro');
+    assert.equal(saudiLeague[0]?.id, 'cs-1');
+
+    assert.ok(suggestLeagueSlugsForQuery('saudi pro').includes('ksa.1'));
+  });
+
+  it('produces mostLikely + 3 distinct alternative scorelines, fair odds, and max-6-line Why This Score with key absences', () => {
+    const match: NormalizedMatch = {
+      ...makeMatch('cs-pred-1', '2027-01-01', 'ksa.1'),
+      competition: 'Saudi Pro League',
+      homeTeam: 'Al Nassr',
+      awayTeam: 'Al Hilal',
+    };
+    const enrichment: EspnSummaryEnrichment = {
+      matchId: match.id,
+      lastFiveHome: [],
+      lastFiveAway: [],
+      h2hEvents: [],
+      playerLeaders: [],
+      liveStats: null,
+      events: [],
+      playerPerformances: [],
+      keyPlayerAbsences: [
+        {
+          teamSide: 'home',
+          teamName: match.homeTeam,
+          playerName: 'Cristiano Ronaldo',
+          position: 'FW',
+          role: 'top_scorer',
+          reason: 'injury',
+          statusText: 'Out (Hamstring)',
+          source: 'injuries',
+        },
+      ],
+      fetchedAt: '2026-12-22T00:00:00.000Z',
+    };
+
+    const idxEmpty = buildAnalyticsIndex([match], {}, new Map(), 'cs-empty');
+    const idxAdj = buildAnalyticsIndex(
+      [match],
+      {},
+      new Map([[match.id, enrichment]]),
+      'cs-adj'
+    );
+
+    const basePred = buildCorrectScorePrediction(match, generateMatchAnalysis(match, idxEmpty));
+    const adjPred = buildCorrectScorePrediction(match, generateMatchAnalysis(match, idxAdj));
+
+    assert.equal(adjPred.alternatives.length, 3);
+    const allScores = [adjPred.mostLikely.rawScore, ...adjPred.alternatives.map((a) => a.rawScore)];
+    assert.equal(new Set(allScores).size, 4);
+    assert.ok(adjPred.mostLikely.estimatedOdds > 1);
+    assert.equal(adjPred.oddsLabel, 'Est. fair odds');
+    assert.ok(adjPred.alternatives.every((a) => a.estimatedOdds > 1));
+    assert.ok(adjPred.expectedGoals.home < basePred.expectedGoals.home);
+    assert.equal(adjPred.keyAbsences.impacted, true);
+    assert.ok(adjPred.whyThisScore.length <= 6);
+    assert.ok(
+      adjPred.whyThisScore.some((line) => line.startsWith('Key absence:') && line.includes('Cristiano Ronaldo')),
+      `Expected Key absence line in whyThisScore, got: ${JSON.stringify(adjPred.whyThisScore)}`
+    );
   });
 });

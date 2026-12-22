@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   buildAnalyticsIndex,
+  buildCorrectScorePrediction,
   buildGameTicket,
   buildTargetOddsSlip,
   calibrateMatchOddsProbabilities,
@@ -20,6 +21,7 @@ import {
   resolveScheduleScopeTargetDate,
   type AccumulatorSlipRequest,
   type AnalyticsIndex,
+  type CorrectScorePredictionResult,
   type EspnSummaryEnrichment,
   type FullMatchAnalysisReport,
   type GameTicketRequest,
@@ -39,6 +41,13 @@ import {
   type StandingRow,
   type TeamMatchRecord,
 } from './analyticsEngine.ts';
+import {
+  expandQueryAliases,
+  filterAndRankMatches,
+  normalizeSearchText,
+  splitFixtureQuery,
+  suggestLeagueSlugsForQuery,
+} from './src/utils/fuzzyMatchSearch.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2733,6 +2742,304 @@ app.post('/api/ticket/swap-leg', (req, res) => {
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Failed to swap ticket leg.' });
   }
+});
+
+// --- Correct Score Prediction: Smart Typo-Tolerant Search & Exact-Score Endpoints ---
+
+interface CorrectScoreSearchCacheEntry {
+  matches: NormalizedMatch[];
+  ts: number;
+}
+const CORRECT_SCORE_CACHE_TTL_MS = 2 * 60 * 1000;
+const CORRECT_SCORE_CACHE_MAX = 60;
+const correctScoreSearchCache = new Map<string, CorrectScoreSearchCacheEntry>();
+
+function setCorrectScoreCache(key: string, matches: NormalizedMatch[]) {
+  if (correctScoreSearchCache.size >= CORRECT_SCORE_CACHE_MAX) {
+    const oldestKey = correctScoreSearchCache.keys().next().value;
+    if (oldestKey) correctScoreSearchCache.delete(oldestKey);
+  }
+  correctScoreSearchCache.set(key, { matches, ts: Date.now() });
+}
+
+async function fetchEspnTeamSearchItems(term: string): Promise<{ id: string; league: string; displayName: string }[]> {
+  const url = `https://site.api.espn.com/apis/common/v3/search?query=${encodeURIComponent(term)}&limit=6&type=team`;
+  try {
+    const res = await fetchWithTimeout(url, {}, 2200);
+    if (!res.ok) return [];
+    const json = await res.json();
+    const items = Array.isArray(json?.items) ? json.items : [];
+    const out: { id: string; league: string; displayName: string }[] = [];
+    for (const item of items) {
+      const sport = String(item?.sport || '').toLowerCase();
+      if (sport && sport !== 'soccer') continue;
+      const id = String(item?.id || '').trim();
+      const league = String(item?.defaultLeagueSlug || '').trim();
+      const displayName = String(item?.displayName || '').trim();
+      if (id && league) {
+        out.push({ id, league, displayName });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fetchEspnTeamUpcomingFixtures(
+  teamId: string,
+  leagueSlug: string,
+  timestamp: string
+): Promise<NormalizedMatch[]> {
+  const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(leagueSlug)}/teams/${encodeURIComponent(teamId)}/schedule?fixture=true`;
+  try {
+    const res = await fetchWithTimeout(url, {}, 2500);
+    if (!res.ok) return [];
+    const json = await res.json();
+    const teamLeague = json?.team?.league || json?.league;
+    const defaultLeagueName = String(teamLeague?.name || leagueSlug);
+    const defaultLeagueLogo = teamLeague?.logos?.[0]?.href || null;
+    const events = Array.isArray(json?.events) ? json.events : [];
+    const parsed: NormalizedMatch[] = [];
+    const seen = new Set<string>();
+    for (const ev of events.slice(0, 12)) {
+      const evLeagueId = String(ev?.league?.slug || ev?.competitions?.[0]?.league?.slug || leagueSlug);
+      const evLeagueName = String(
+        ev?.league?.name || ev?.competitions?.[0]?.league?.name || defaultLeagueName
+      );
+      const evLeagueLogo = ev?.league?.logos?.[0]?.href || defaultLeagueLogo;
+      const m = parseEspnEvent(ev, evLeagueId, evLeagueName, evLeagueLogo, timestamp);
+      if (m && !seen.has(m.id)) {
+        seen.add(m.id);
+        parsed.push(m);
+      }
+    }
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+async function discoverLiveEspnMatchesForQuery(rawQuery: string, lagosToday: string): Promise<NormalizedMatch[]> {
+  const cacheKey = normalizeSearchText(rawQuery);
+  if (!cacheKey || cacheKey.length < 2) return [];
+  const cached = correctScoreSearchCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < CORRECT_SCORE_CACHE_TTL_MS) {
+    return cached.matches;
+  }
+
+  const timestamp = new Date().toISOString();
+  const pair = splitFixtureQuery(rawQuery);
+  const searchTerms: string[] = [];
+  if (pair) {
+    const leftAliases = expandQueryAliases(pair[0]);
+    const rightAliases = expandQueryAliases(pair[1]);
+    searchTerms.push(leftAliases[leftAliases.length - 1] || pair[0]);
+    searchTerms.push(rightAliases[rightAliases.length - 1] || pair[1]);
+  } else {
+    const aliases = expandQueryAliases(rawQuery);
+    searchTerms.push(aliases[aliases.length - 1] || rawQuery.trim());
+    if (aliases.length > 1 && aliases[0] !== searchTerms[0]) {
+      searchTerms.push(aliases[0]);
+    }
+  }
+
+  const uniqueTerms = Array.from(new Set(searchTerms.map((t) => t.trim()).filter((t) => t.length >= 2))).slice(0, 3);
+  const suggestedSlugs = suggestLeagueSlugsForQuery(rawQuery, 2);
+
+  const collected: NormalizedMatch[] = [];
+  const deadlinePromise = new Promise<void>((resolve) => setTimeout(resolve, 3500));
+
+  const workPromise = (async () => {
+    const [teamResultsLists, leagueScoreboards] = await Promise.all([
+      Promise.all(uniqueTerms.map((t) => fetchEspnTeamSearchItems(t))),
+      Promise.all(suggestedSlugs.map((slug) => fetchEspnLeagueScoreboard(slug))),
+    ]);
+
+    for (const list of leagueScoreboards) {
+      collected.push(...list);
+    }
+
+    const uniqueTeams: { id: string; league: string; displayName: string }[] = [];
+    const seenTeams = new Set<string>();
+    for (const list of teamResultsLists) {
+      for (const item of list.slice(0, 2)) {
+        const key = `${item.league}:${item.id}`;
+        if (!seenTeams.has(key)) {
+          seenTeams.add(key);
+          uniqueTeams.push(item);
+        }
+        if (uniqueTeams.length >= 3) break;
+      }
+      if (uniqueTeams.length >= 3) break;
+    }
+
+    if (uniqueTeams.length > 0) {
+      const schedules = await Promise.all(
+        uniqueTeams.map((team) => fetchEspnTeamUpcomingFixtures(team.id, team.league, timestamp))
+      );
+      for (const sched of schedules) {
+        collected.push(...sched);
+      }
+    }
+  })();
+
+  await Promise.race([workPromise, deadlinePromise]);
+
+  // Deduplicate and merge into centralDatabase without dropping existing richer records
+  const dedupedMap = new Map<string, NormalizedMatch>();
+  for (const m of collected) {
+    if (!dedupedMap.has(m.id)) dedupedMap.set(m.id, m);
+  }
+  const discovered = Array.from(dedupedMap.values());
+  if (discovered.length > 0) {
+    centralDatabase.matches = upsertMatches(centralDatabase.matches, discovered, lagosToday);
+    rebuildAutonomousAnalytics();
+  }
+  setCorrectScoreCache(cacheKey, discovered);
+  return discovered;
+}
+
+function serializeCorrectScoreSearchMatch(m: NormalizedMatch) {
+  return {
+    id: m.id,
+    competitionId: m.competitionId,
+    competition: m.competition,
+    competitionLogo: m.competitionLogo,
+    date: m.date,
+    kickoff: m.kickoff,
+    timezone: m.timezone,
+    homeTeam: m.homeTeam,
+    awayTeam: m.awayTeam,
+    homeLogo: m.homeLogo,
+    awayLogo: m.awayLogo,
+    status: m.status,
+    statusDetail: m.statusDetail,
+    minute: m.minute,
+    homeScore: m.homeScore,
+    awayScore: m.awayScore,
+  };
+}
+
+app.get('/api/correct-score/search', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const lagosToday = getLagosTodayStr();
+    const rawQuery = String(req.query.q || '').trim().slice(0, 120);
+    const scope = normalizeScheduleScope(req.query.scope, lagosToday);
+    const targetDate = resolveScheduleScopeTargetDate(scope, lagosToday);
+    const liveLimit = Math.min(30, Math.max(5, Number(req.query.limit) || 20));
+
+    let liveApiQueried = false;
+    if (rawQuery.length >= 2) {
+      liveApiQueried = true;
+      await discoverLiveEspnMatchesForQuery(rawQuery, lagosToday);
+    }
+
+    // Active fixture pool excludes postponed/cancelled; prefer live/upcoming but keep recent matches discoverable
+    const searchableAll = centralDatabase.matches.filter(
+      (m) => m.status === 'LIVE' || m.status === 'UPCOMING' || m.status === 'FINISHED'
+    );
+    const allRanked = rawQuery
+      ? filterAndRankMatches(searchableAll, rawQuery, 40)
+      : filterAndRankMatches(
+          searchableAll.filter((m) => m.status === 'LIVE' || m.status === 'UPCOMING'),
+          '',
+          40
+        );
+
+    const scopedPool = targetDate ? searchableAll.filter((m) => m.date === targetDate) : searchableAll;
+    const scopedRanked = rawQuery
+      ? filterAndRankMatches(scopedPool, rawQuery, liveLimit)
+      : filterAndRankMatches(
+          scopedPool.filter((m) => m.status === 'LIVE' || m.status === 'UPCOMING'),
+          '',
+          liveLimit
+        );
+
+    const dayCounts: Record<string, number> = {};
+    for (const m of centralDatabase.matches) {
+      if (m.status === 'LIVE' || m.status === 'UPCOMING') {
+        if (m.date) dayCounts[m.date] = (dayCounts[m.date] || 0) + 1;
+      }
+    }
+    const weekDays = getUpcomingWeekDays(lagosToday, 7).map((d) => ({
+      ...d,
+      count: dayCounts[d.date] || 0,
+    }));
+
+    return res.status(200).json({
+      matches: scopedRanked.map(serializeCorrectScoreSearchMatch),
+      total: scopedRanked.length,
+      allScopeMatchCount: allRanked.length,
+      query: rawQuery,
+      scope,
+      dayCounts,
+      weekDays,
+      counts: {
+        today: centralDatabase.matches.filter(
+          (m) => m.date === lagosToday && (m.status === 'LIVE' || m.status === 'UPCOMING')
+        ).length,
+        tomorrow: centralDatabase.matches.filter(
+          (m) => m.date === addDaysToDateStr(lagosToday, 1) && (m.status === 'LIVE' || m.status === 'UPCOMING')
+        ).length,
+        all: centralDatabase.matches.filter((m) => m.status === 'LIVE' || m.status === 'UPCOMING').length,
+      },
+      liveApiQueried,
+      timezone: DISPLAY_TIMEZONE,
+    });
+  } catch (err: any) {
+    console.error('[GET /api/correct-score/search] Error:', err?.message || err);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: 'Search is temporarily busy—please retry in a moment.',
+        matches: [],
+        total: 0,
+        allScopeMatchCount: 0,
+      });
+    }
+  }
+});
+
+async function handleCorrectScorePredict(matchIdRaw: string, forceRefresh: boolean, res: express.Response) {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const matchId = String(matchIdRaw || '').trim();
+    if (!matchId) {
+      return res.status(400).json({ error: 'Please select a valid match to predict its score.' });
+    }
+    const match = centralDatabase.matches.find((m) => m.id === matchId);
+    if (!match) {
+      return res.status(404).json({ error: 'Match not found. Please search again to load the fixture.' });
+    }
+
+    if (match.id.startsWith('espn-')) {
+      // Guard enrichment fetch so slow upstream summary responses never hang Render
+      await Promise.race([
+        fetchAndCacheEspnSummary(match, forceRefresh).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+      ]);
+    }
+
+    const report = getOrComputeReport(match);
+    const prediction: CorrectScorePredictionResult = buildCorrectScorePrediction(match, report);
+    return res.status(200).json(prediction);
+  } catch (err: any) {
+    console.error('[CorrectScorePredict] Error:', err?.message || err);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        error: 'Server is busy or timed out—please retry generating this score prediction.',
+      });
+    }
+  }
+}
+
+app.post('/api/correct-score/predict', async (req, res) => {
+  await handleCorrectScorePredict(String(req.body?.matchId || ''), Boolean(req.body?.forceRefresh), res);
+});
+
+app.get('/api/correct-score/predict/:matchId', async (req, res) => {
+  await handleCorrectScorePredict(String(req.params?.matchId || ''), req.query.refresh === '1', res);
 });
 
 // Lookup live/finished status, scores, stats, and goal events for ticket legs

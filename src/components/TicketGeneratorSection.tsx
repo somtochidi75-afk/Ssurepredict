@@ -41,8 +41,9 @@ import {
 } from '../utils/ticketStorage';
 import { formatWhyProbabilityLines } from '../utils/formatWhyProbability';
 import CompetitionMultiSelect from './CompetitionMultiSelect';
+import CorrectScorePanel from './CorrectScorePanel';
 
-export type GeneratorMode = 'combined' | 'per-leg' | 'auto-surest';
+export type GeneratorMode = 'combined' | 'per-leg' | 'auto-surest' | 'correct-score';
 
 export type ScheduleWindowScope = 'today' | 'tomorrow' | 'all' | string;
 
@@ -387,7 +388,7 @@ export default function TicketGeneratorSection({
       setCombinedState(updater);
     } else if (mode === 'per-leg') {
       setPerLegState(updater);
-    } else {
+    } else if (mode === 'auto-surest') {
       setAutoSurestState(updater);
     }
   }, []);
@@ -455,10 +456,13 @@ export default function TicketGeneratorSection({
       ? combinedState.scope
       : activeMode === 'per-leg'
         ? perLegState.scope
-        : autoSurestState.scope;
+        : activeMode === 'auto-surest'
+          ? autoSurestState.scope
+          : 'all';
   useEffect(() => {
+    if (activeMode === 'correct-score') return;
     fetchWindowMarkets(activeScope);
-  }, [activeScope, fetchWindowMarkets]);
+  }, [activeMode, activeScope, fetchWindowMarkets]);
 
   const handleGenerateForMode = useCallback(
     async (
@@ -716,6 +720,7 @@ export default function TicketGeneratorSection({
           }
         }
       }
+      if (mode === 'correct-score') return;
       saveActiveGeneratorTicket(mode, null);
       patchState(mode, (prev) => ({
         ...prev,
@@ -1779,7 +1784,7 @@ export default function TicketGeneratorSection({
             <span>Odds &amp; Game Ticket Generator</span>
           </h2>
           <p className="text-zinc-400 text-sm">
-            Choose Estimated Ticket Success Rate, Each-Leg Success Rate, or Target Odds Only (Auto-Surest) to build your ticket directly.
+            Choose Estimated Ticket Success Rate, Each-Leg Success Rate, Target Odds Only (Auto-Surest), or Correct Score Prediction.
           </p>
         </div>
 
@@ -1875,7 +1880,7 @@ export default function TicketGeneratorSection({
         <div
           role="tablist"
           aria-label="Choose Generator Type"
-          className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-zinc-900/70 border border-zinc-800 p-2 rounded-2xl"
+          className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 bg-zinc-900/70 border border-zinc-800 p-2 rounded-2xl"
         >
           <button
             type="button"
@@ -1963,12 +1968,46 @@ export default function TicketGeneratorSection({
                 : `${autoSurestState.targetOdds}x`}
             </span>
           </button>
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeMode === 'correct-score'}
+            onClick={() => setActiveMode('correct-score')}
+            className={`flex items-center justify-between gap-3 px-4 py-3.5 rounded-xl border text-left transition ${
+              activeMode === 'correct-score'
+                ? 'bg-amber-500/15 border-amber-500/60 text-white shadow-lg shadow-amber-500/10'
+                : 'bg-zinc-950/60 border-zinc-800/80 text-zinc-400 hover:text-white'
+            }`}
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border bg-amber-500/20 border-amber-500/50 text-amber-300">
+                <Target className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-sm font-extrabold truncate">Correct Score Prediction</div>
+                <div className="text-[11px] text-zinc-400 line-clamp-1">
+                  Search any match, club, or league to get the top predicted exact scorelines.
+                </div>
+              </div>
+            </div>
+            <span className="shrink-0 px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-500/40 text-[10px] font-mono font-bold text-amber-300">
+              Score
+            </span>
+          </button>
         </div>
       </div>
 
       <div className={activeMode === 'combined' ? 'block' : 'hidden'}>{renderModeWorkspace('combined')}</div>
       <div className={activeMode === 'per-leg' ? 'block' : 'hidden'}>{renderModeWorkspace('per-leg')}</div>
       <div className={activeMode === 'auto-surest' ? 'block' : 'hidden'}>{renderModeWorkspace('auto-surest')}</div>
+      <div className={activeMode === 'correct-score' ? 'block' : 'hidden'}>
+        <CorrectScorePanel
+          counts={displayCounts}
+          renderCrest={renderCrest}
+          fetchJsonWithRetry={fetchJsonWithRetry}
+        />
+      </div>
     </div>
   );
 }
