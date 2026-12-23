@@ -40,6 +40,13 @@ import {
   clearAllLocalTickets,
 } from '../utils/ticketStorage';
 import { formatWhyProbabilityLines } from '../utils/formatWhyProbability';
+import {
+  encodeScheduleScopeFromDates,
+  formatMultiScheduleScopeLabel,
+  getTodayIsoInTimezone,
+  parseScheduleDates,
+  toggleSelectedDate,
+} from '../utils/scheduleDates';
 import CompetitionMultiSelect from './CompetitionMultiSelect';
 import CorrectScorePanel from './CorrectScorePanel';
 
@@ -64,17 +71,7 @@ const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
 function formatWindowLabel(scope: string): string {
-  if (scope === 'today') return "Today's Games";
-  if (scope === 'tomorrow') return "Tomorrow's Games";
-  if (scope === 'all') return 'Upcoming Games';
-  if (ISO_DATE_RE.test(scope)) {
-    const d = new Date(`${scope}T00:00:00Z`);
-    if (!Number.isNaN(d.getTime())) {
-      return `${WEEKDAY_SHORT[d.getUTCDay()]}, ${MONTH_SHORT[d.getUTCMonth()]} ${d.getUTCDate()}`;
-    }
-    return scope;
-  }
-  return 'Upcoming Games';
+  return formatMultiScheduleScopeLabel(scope);
 }
 
 function buildFallbackWeekDays(countsMap: Record<string, number>): WeekDayOption[] {
@@ -377,10 +374,16 @@ export default function TicketGeneratorSection({
   const fetchWindowMarkets = useCallback(
     async (scope: ScheduleWindowScope, sportOverride?: GeneratorSport) => {
       const targetSport = sportOverride ?? activeSport;
+      const lagosToday = getTodayIsoInTimezone('Africa/Lagos');
+      const selectedDates = parseScheduleDates(undefined, scope, lagosToday);
+      const query = new URLSearchParams({ scope });
+      if (selectedDates.length > 0) {
+        query.set('dates', selectedDates.join(','));
+      }
       const endpoint =
         targetSport === 'basketball'
-          ? `/api/basketball/markets?scope=${encodeURIComponent(scope)}`
-          : `/api/odds/markets?scope=${encodeURIComponent(scope)}`;
+          ? `/api/basketball/markets?${query.toString()}`
+          : `/api/odds/markets?${query.toString()}`;
       try {
         const data = await fetchJsonWithRetry(endpoint);
         if (targetSport === 'basketball') {
@@ -595,6 +598,8 @@ export default function TicketGeneratorSection({
 
       try {
         const targetNum = Math.max(1.1, Number(nextTargetOddsStr) || 2.0);
+        const lagosToday = getTodayIsoInTimezone('Africa/Lagos');
+        const nextDates = parseScheduleDates(undefined, nextScope, lagosToday);
         const result = await fetchJsonWithRetry(generateEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -605,6 +610,7 @@ export default function TicketGeneratorSection({
             minSuccessRate: nextRate,
             targetSuccessRate: nextRate,
             scheduleScope: nextScope,
+            ...(nextDates.length > 0 ? { dates: nextDates } : {}),
             competition: compParam,
             competitions: nextComps,
             variationSeed: overrideSeed,
@@ -684,6 +690,8 @@ export default function TicketGeneratorSection({
           activeSport === 'basketball'
             ? '/api/basketball/ticket/swap-leg'
             : '/api/ticket/swap-leg';
+        const lagosToday = getTodayIsoInTimezone('Africa/Lagos');
+        const swapDates = parseScheduleDates(undefined, current.scope, lagosToday);
         const res = await fetchJsonWithRetry(swapEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -696,6 +704,7 @@ export default function TicketGeneratorSection({
             minSuccessRate: swapFloor,
             targetSuccessRate: mode === 'auto-surest' ? 0 : current.rate,
             scheduleScope: current.scope,
+            ...(swapDates.length > 0 ? { dates: swapDates } : {}),
             competition: current.competitions.length > 0 ? current.competitions.join(',') : 'ALL',
             competitions: current.competitions,
             excludedMatchIds: currentTicketMatchIds,
@@ -906,24 +915,49 @@ export default function TicketGeneratorSection({
       handleGenerateForMode(mode, 0, [], { competitions: [] });
     };
 
-    const isSpecificDayScope = ISO_DATE_RE.test(state.scope);
-    const activeDayOption = isSpecificDayScope
-      ? displayWeekDays.find((d) => d.date === state.scope) || null
-      : null;
-    const isSelectedDayEmpty =
-      isSpecificDayScope &&
-      (activeDayOption ? activeDayOption.count === 0 : (activeDayCounts[state.scope] ?? 0) === 0) &&
+    const lagosToday = displayWeekDays[0]?.date || getTodayIsoInTimezone('Africa/Lagos');
+    const lagosTomorrow = displayWeekDays[1]?.date || '';
+    const selectedDates = parseScheduleDates(undefined, state.scope, lagosToday);
+    const selectedDateSet = new Set(selectedDates);
+    const isAllUpcomingSelected = selectedDates.length === 0;
+    const isTodaySelected = selectedDateSet.has(lagosToday);
+    const isTomorrowSelected = Boolean(lagosTomorrow && selectedDateSet.has(lagosTomorrow));
+
+    const combinedSelectedGames = isAllUpcomingSelected
+      ? displayCounts.all
+      : selectedDates.reduce((sum, d) => {
+          if (d === lagosToday && activeDayCounts[d] === undefined) return sum + displayCounts.today;
+          if (d === lagosTomorrow && activeDayCounts[d] === undefined) return sum + displayCounts.tomorrow;
+          return sum + (activeDayCounts[d] ?? 0);
+        }, 0);
+
+    const handleToggleDate = (isoDate: string) => {
+      if (!isoDate) return;
+      const nextDates = toggleSelectedDate(selectedDates, isoDate);
+      const nextScope = encodeScheduleScopeFromDates(nextDates, lagosToday);
+      patchState(mode, (prev) => ({ ...prev, scope: nextScope }));
+      fetchWindowMarkets(nextScope);
+    };
+
+    const handleSelectAllUpcoming = () => {
+      patchState(mode, (prev) => ({ ...prev, scope: 'all' }));
+      fetchWindowMarkets('all');
+    };
+
+    const isSelectedDaysEmpty =
+      !isAllUpcomingSelected &&
+      combinedSelectedGames === 0 &&
       Object.keys(activeDayCounts).length > 0;
 
     const isWindowShortage =
-      state.scope !== 'all' &&
-      (isSelectedDayEmpty ||
+      !isAllUpcomingSelected &&
+      (isSelectedDaysEmpty ||
         (state.ticket &&
           (state.ticket.legs?.length === 0 ||
             (!state.ticket.targetAchieved && Number(state.ticket.actualCombinedOdds) < Number(state.ticket.targetOdds)))));
     const activeWindowCompetitions = isBasketball
       ? bballCompetitionsByScope[state.scope] ?? []
-      : windowCompetitionsByScope[state.scope] ?? (isSpecificDayScope ? [] : allCompetitions);
+      : windowCompetitionsByScope[state.scope] ?? (selectedDates.length > 0 ? [] : allCompetitions);
 
     const settlement =
       state.ticket && Array.isArray(state.ticket.legs) && state.ticket.legs.length > 0
@@ -1097,20 +1131,25 @@ export default function TicketGeneratorSection({
           </div>
           )}
 
-          {/* Match Window Toggle: Today's Games vs Tomorrow's Games vs Upcoming Games */}
+          {/* Multi-Select Match Window Toggle: Today, Tomorrow, All Upcoming & Days of the Week */}
           <div className="space-y-3 pt-1">
-            <label className="text-xs font-semibold text-zinc-300 block">
-              {isAutoSurest ? '2. Match Window Toggle' : '3. Match Window Toggle'}
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-semibold text-zinc-300 block">
+                {isAutoSurest ? '2. Match Window Toggle' : '3. Match Window Toggle'}
+              </label>
+              <span className="text-[10px] font-mono text-zinc-400">
+                {isAllUpcomingSelected
+                  ? `Selected: All Upcoming • ${combinedSelectedGames} games`
+                  : `Selected: ${selectedDates.length} ${selectedDates.length === 1 ? 'day' : 'days'} • ${combinedSelectedGames} games`}
+              </span>
+            </div>
             <div className="grid grid-cols-3 gap-1.5 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
               <button
                 type="button"
-                onClick={() => {
-                  patchState(mode, (prev) => ({ ...prev, scope: 'today' }));
-                  fetchWindowMarkets('today');
-                }}
+                aria-pressed={isTodaySelected}
+                onClick={() => handleToggleDate(lagosToday)}
                 className={`py-2 px-2 rounded-lg text-[11px] sm:text-xs font-semibold transition ${
-                  state.scope === 'today'
+                  isTodaySelected
                     ? isAutoSurest
                       ? 'bg-cyan-500 text-zinc-950 font-bold'
                       : isPerLeg
@@ -1119,53 +1158,49 @@ export default function TicketGeneratorSection({
                     : 'text-zinc-400 hover:text-white'
                 }`}
               >
-                Today&apos;s Games
+                Today ({displayCounts.today})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  patchState(mode, (prev) => ({ ...prev, scope: 'tomorrow' }));
-                  fetchWindowMarkets('tomorrow');
-                }}
+                aria-pressed={isTomorrowSelected}
+                onClick={() => handleToggleDate(lagosTomorrow)}
                 className={`py-2 px-2 rounded-lg text-[11px] sm:text-xs font-semibold transition ${
-                  state.scope === 'tomorrow'
+                  isTomorrowSelected
                     ? 'bg-amber-500 text-zinc-950 font-bold'
                     : 'text-zinc-400 hover:text-white'
                 }`}
               >
-                Tomorrow&apos;s Games
+                Tomorrow ({displayCounts.tomorrow})
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  patchState(mode, (prev) => ({ ...prev, scope: 'all' }));
-                  fetchWindowMarkets('all');
-                }}
+                aria-pressed={isAllUpcomingSelected}
+                onClick={handleSelectAllUpcoming}
                 className={`py-2 px-2 rounded-lg text-[11px] sm:text-xs font-semibold transition ${
-                  state.scope === 'all'
+                  isAllUpcomingSelected
                     ? 'bg-cyan-500 text-zinc-950 font-bold'
                     : 'text-zinc-400 hover:text-white'
                 }`}
               >
-                Upcoming Games
+                All Upcoming
               </button>
             </div>
 
-            {/* Upcoming 7-Day Weekday Selector (mobile-safe horizontal scroll) */}
+            {/* Upcoming 7-Day Multi-Select Weekday Selector (mobile-safe horizontal scroll) */}
             <div className="space-y-1.5 min-w-0">
               <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5">
-                <span>Days of the Week (7-Day Window)</span>
-                <span className="font-mono text-zinc-400">
-                  {isSpecificDayScope ? formatWindowLabel(state.scope) : 'WAT'}
+                <span>Days of the Week (Tap to Multi-Select)</span>
+                <span className="font-mono text-zinc-400 truncate max-w-[160px]">
+                  {isAllUpcomingSelected ? 'WAT' : formatWindowLabel(state.scope)}
                 </span>
               </div>
               <div
                 role="group"
-                aria-label="Select Day of the Week"
+                aria-label="Multi-select Days of the Week"
                 className="flex gap-1.5 overflow-x-auto pb-1 max-w-full"
               >
                 {displayWeekDays.map((day) => {
-                  const isSelected = state.scope === day.date;
+                  const isSelected = selectedDateSet.has(day.date);
                   const activeDayClass = isAutoSurest
                     ? 'bg-cyan-500/20 border-cyan-400/70 text-cyan-200 font-bold'
                     : isPerLeg
@@ -1175,11 +1210,9 @@ export default function TicketGeneratorSection({
                     <button
                       key={day.date}
                       type="button"
-                      onClick={() => {
-                        patchState(mode, (prev) => ({ ...prev, scope: day.date, competitions: [] }));
-                        fetchWindowMarkets(day.date);
-                      }}
-                      title={`${day.weekdayLong}, ${day.monthShort} ${day.dayNum} (${day.count} games)`}
+                      aria-pressed={isSelected}
+                      onClick={() => handleToggleDate(day.date)}
+                      title={`${day.weekdayLong}, ${day.monthShort} ${day.dayNum} (${day.count} games) — tap to toggle`}
                       className={`shrink-0 flex flex-col items-center justify-center min-w-[54px] px-2 py-1.5 rounded-lg border text-[11px] leading-tight transition whitespace-nowrap ${
                         isSelected
                           ? activeDayClass
@@ -1204,9 +1237,9 @@ export default function TicketGeneratorSection({
                 <div className="flex items-start gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
                   <span>
-                    {isSelectedDayEmpty
-                      ? `No fixtures with odds are scheduled for ${formatWindowLabel(state.scope)} yet. Switch to Upcoming Games.`
-                      : `Not enough matches matching your criteria in ${formatWindowLabel(state.scope)}. Switch to Upcoming Games.`}
+                    {isSelectedDaysEmpty
+                      ? `No fixtures with odds are scheduled for ${formatWindowLabel(state.scope)} yet. Switch to All Upcoming.`
+                      : `Not enough matches matching your criteria in ${formatWindowLabel(state.scope)}. Switch to All Upcoming.`}
                   </span>
                 </div>
                 <button
@@ -1214,7 +1247,7 @@ export default function TicketGeneratorSection({
                   onClick={handleSwitchAllGames}
                   className="w-full py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-bold text-xs transition shadow-sm"
                 >
-                  Switch to Upcoming Games
+                  Switch to All Upcoming
                 </button>
               </div>
             )}

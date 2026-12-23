@@ -11,6 +11,13 @@ import {
   X,
 } from 'lucide-react';
 import { filterAndRankMatches, type SearchableMatchLike } from '../utils/fuzzyMatchSearch';
+import {
+  encodeScheduleScopeFromDates,
+  formatMultiScheduleScopeLabel,
+  getTodayIsoInTimezone,
+  parseScheduleDates,
+  toggleSelectedDate,
+} from '../utils/scheduleDates';
 
 export interface CorrectScoreSearchMatch extends SearchableMatchLike {
   competitionLogo: string | null;
@@ -164,16 +171,7 @@ const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
 function formatWindowLabel(scope: string): string {
-  if (scope === 'today') return "Today's Games";
-  if (scope === 'tomorrow') return "Tomorrow's Games";
-  if (scope === 'all') return 'All Upcoming';
-  if (ISO_DATE_RE.test(scope)) {
-    const d = new Date(`${scope}T00:00:00Z`);
-    if (!Number.isNaN(d.getTime())) {
-      return `${WEEKDAY_SHORT[d.getUTCDay()]}, ${MONTH_SHORT[d.getUTCMonth()]} ${d.getUTCDate()}`;
-    }
-  }
-  return 'All Upcoming';
+  return formatMultiScheduleScopeLabel(scope);
 }
 
 function buildFallbackWeekDays(countsMap: Record<string, number>): WeekDayOption[] {
@@ -265,7 +263,12 @@ export default function CorrectScorePanel({
       try {
         const params = new URLSearchParams();
         if (rawQ.trim()) params.set('q', rawQ.trim());
+        const lagosToday = getTodayIsoInTimezone('Africa/Lagos');
+        const selectedDates = parseScheduleDates(undefined, rawScope, lagosToday);
         params.set('scope', rawScope);
+        if (selectedDates.length > 0) {
+          params.set('dates', selectedDates.join(','));
+        }
         const data = await fetchJsonWithRetry(`${searchEndpoint}?${params.toString()}`);
         if (seq !== requestSeqRef.current) return;
 
@@ -316,13 +319,16 @@ export default function CorrectScorePanel({
 
   const displayedMatches = useMemo(() => {
     if (!searching || !query.trim() || cachedPool.length === 0) return results;
+    const lagosToday = displayWeekDays[0]?.date || getTodayIsoInTimezone('Africa/Lagos');
+    const activeDates = parseScheduleDates(undefined, scope, lagosToday);
+    const activeDateSet = activeDates.length > 0 ? new Set(activeDates) : null;
     const localHits = filterAndRankMatches(
-      cachedPool.filter((m) => (ISO_DATE_RE.test(scope) ? m.date === scope : true)),
+      cachedPool.filter((m) => (activeDateSet ? activeDateSet.has(m.date) : true)),
       query,
       15
     );
     return localHits.length > 0 ? localHits : results;
-  }, [searching, query, cachedPool, results, scope]);
+  }, [searching, query, cachedPool, results, scope, displayWeekDays]);
 
   const handlePredict = useCallback(
     async (matchId: string, forceRefresh = false) => {
@@ -385,7 +391,26 @@ export default function CorrectScorePanel({
     setTimeout(() => setCopied(false), 2000);
   }, [isBasketball, basketballPred, footballPred]);
 
-  const isSpecificDayScope = ISO_DATE_RE.test(scope);
+  const lagosToday = displayWeekDays[0]?.date || getTodayIsoInTimezone('Africa/Lagos');
+  const lagosTomorrow = displayWeekDays[1]?.date || '';
+  const selectedDates = parseScheduleDates(undefined, scope, lagosToday);
+  const selectedDateSet = new Set(selectedDates);
+  const isAllUpcomingSelected = selectedDates.length === 0;
+  const isTodaySelected = selectedDateSet.has(lagosToday);
+  const isTomorrowSelected = Boolean(lagosTomorrow && selectedDateSet.has(lagosTomorrow));
+  const combinedSelectedGames = isAllUpcomingSelected
+    ? windowCounts.all
+    : selectedDates.reduce((sum, d) => {
+        if (d === lagosToday && dayCounts[d] === undefined) return sum + windowCounts.today;
+        if (d === lagosTomorrow && dayCounts[d] === undefined) return sum + windowCounts.tomorrow;
+        return sum + (dayCounts[d] ?? 0);
+      }, 0);
+
+  const handleToggleDate = (isoDate: string) => {
+    if (!isoDate) return;
+    const nextDates = toggleSelectedDate(selectedDates, isoDate);
+    setScope(encodeScheduleScopeFromDates(nextDates, lagosToday));
+  };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -454,17 +479,25 @@ export default function CorrectScorePanel({
           </p>
         </form>
 
-        {/* Match Window Filter */}
+        {/* Multi-Select Match Window Filter */}
         <div className="space-y-3 pt-1">
-          <label className="text-xs font-semibold text-zinc-300 block">
-            2. Match Window (Optional)
-          </label>
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs font-semibold text-zinc-300 block">
+              2. Match Window (Optional)
+            </label>
+            <span className="text-[10px] font-mono text-zinc-400">
+              {isAllUpcomingSelected
+                ? `Selected: All Upcoming • ${combinedSelectedGames} games`
+                : `Selected: ${selectedDates.length} ${selectedDates.length === 1 ? 'day' : 'days'} • ${combinedSelectedGames} games`}
+            </span>
+          </div>
           <div className="grid grid-cols-3 gap-1.5 bg-zinc-950 p-1 rounded-xl border border-zinc-800">
             <button
               type="button"
-              onClick={() => setScope('today')}
+              aria-pressed={isTodaySelected}
+              onClick={() => handleToggleDate(lagosToday)}
               className={`py-2 px-2 rounded-lg text-[11px] sm:text-xs font-semibold transition ${
-                scope === 'today'
+                isTodaySelected
                   ? 'bg-amber-500 text-zinc-950 font-bold'
                   : 'text-zinc-400 hover:text-white'
               }`}
@@ -473,9 +506,10 @@ export default function CorrectScorePanel({
             </button>
             <button
               type="button"
-              onClick={() => setScope('tomorrow')}
+              aria-pressed={isTomorrowSelected}
+              onClick={() => handleToggleDate(lagosTomorrow)}
               className={`py-2 px-2 rounded-lg text-[11px] sm:text-xs font-semibold transition ${
-                scope === 'tomorrow'
+                isTomorrowSelected
                   ? 'bg-amber-500 text-zinc-950 font-bold'
                   : 'text-zinc-400 hover:text-white'
               }`}
@@ -484,9 +518,10 @@ export default function CorrectScorePanel({
             </button>
             <button
               type="button"
+              aria-pressed={isAllUpcomingSelected}
               onClick={() => setScope('all')}
               className={`py-2 px-2 rounded-lg text-[11px] sm:text-xs font-semibold transition ${
-                scope === 'all'
+                isAllUpcomingSelected
                   ? 'bg-amber-500 text-zinc-950 font-bold'
                   : 'text-zinc-400 hover:text-white'
               }`}
@@ -497,24 +532,25 @@ export default function CorrectScorePanel({
 
           <div className="space-y-1.5 min-w-0">
             <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500 px-0.5">
-              <span>Days of the Week (7-Day Window)</span>
-              <span className="font-mono text-zinc-400">
-                {isSpecificDayScope ? formatWindowLabel(scope) : 'WAT'}
+              <span>Days of the Week (Tap to Multi-Select)</span>
+              <span className="font-mono text-zinc-400 truncate max-w-[160px]">
+                {isAllUpcomingSelected ? 'WAT' : formatWindowLabel(scope)}
               </span>
             </div>
             <div
               role="group"
-              aria-label="Filter score search by day of the week"
+              aria-label="Multi-select days of the week for score search"
               className="flex gap-1.5 overflow-x-auto pb-1 max-w-full"
             >
               {displayWeekDays.map((day) => {
-                const isSelected = scope === day.date;
+                const isSelected = selectedDateSet.has(day.date);
                 return (
                   <button
                     key={day.date}
                     type="button"
-                    onClick={() => setScope(day.date)}
-                    title={`${day.weekdayLong}, ${day.monthShort} ${day.dayNum} (${day.count} games)`}
+                    aria-pressed={isSelected}
+                    onClick={() => handleToggleDate(day.date)}
+                    title={`${day.weekdayLong}, ${day.monthShort} ${day.dayNum} (${day.count} games) — tap to toggle`}
                     className={`shrink-0 flex flex-col items-center justify-center min-w-[54px] px-2 py-1.5 rounded-lg border text-[11px] leading-tight transition whitespace-nowrap ${
                       isSelected
                         ? 'bg-amber-500/20 border-amber-400/70 text-amber-200 font-bold'

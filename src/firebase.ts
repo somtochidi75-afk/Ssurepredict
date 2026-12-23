@@ -853,7 +853,8 @@ export async function saveUserTicket(ticket: any, userId: string): Promise<strin
       scheduleScope:
         ticket.scheduleScope === 'today' ||
         ticket.scheduleScope === 'tomorrow' ||
-        (typeof ticket.scheduleScope === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(ticket.scheduleScope))
+        (typeof ticket.scheduleScope === 'string' &&
+          /^\d{4}-\d{2}-\d{2}(,\d{4}-\d{2}-\d{2})*$/.test(ticket.scheduleScope))
           ? ticket.scheduleScope
           : 'all',
       legCount: Number(ticket.legCount) || ticket.legs?.length || 0,

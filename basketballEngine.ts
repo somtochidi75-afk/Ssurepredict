@@ -8,7 +8,7 @@ import {
   matchesCompetitionFilter,
   normalizeScheduleScope,
   parseCompetitionFilter,
-  resolveScheduleScopeTargetDate,
+  resolveScheduleScopeTargetDates,
   type GameTicketLeg,
   type GameTicketResult,
   type KeyPlayerAbsence,
@@ -150,6 +150,7 @@ export interface BasketballTicketRequest {
   minSuccessRate: number;
   targetSuccessRate?: number;
   scheduleScope: ScheduleScope | 'upcoming';
+  dates?: string[];
   competition?: string | string[];
   competitions?: string[];
   variationSeed?: number;
@@ -647,8 +648,9 @@ export function buildBasketballTicket(
   const targetSuccessRate = isAutoSurest
     ? 0
     : clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
-  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday);
-  const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
+  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday, req.dates);
+  const targetDates = resolveScheduleScopeTargetDates(scheduleScope, lagosToday, req.dates);
+  const targetDateSet = targetDates ? new Set(targetDates) : null;
   const compFilter = parseCompetitionFilter(req.competition, req.competitions);
   const excludedMatches = new Set(req.excludedMatchIds || []);
   const excludedSelections = new Set(req.excludedSelectionIds || []);
@@ -658,7 +660,7 @@ export function buildBasketballTicket(
   const seenIds = new Set<string>();
   const scoped = poolItems.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
-    if (targetDate && match.date !== targetDate) return false;
+    if (targetDateSet && !targetDateSet.has(match.date)) return false;
     if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
     if (seenIds.has(match.id)) return false;

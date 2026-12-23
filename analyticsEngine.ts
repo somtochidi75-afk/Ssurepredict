@@ -1,3 +1,9 @@
+import {
+  encodeScheduleScopeFromDates,
+  formatMultiScheduleScopeLabel,
+  parseScheduleDates,
+} from './src/utils/scheduleDates.ts';
+
 export type MatchStatus = 'LIVE' | 'UPCOMING' | 'FINISHED' | 'POSTPONED' | 'CANCELLED' | 'SUSPENDED';
 
 export interface MatchStatItem {
@@ -2441,17 +2447,30 @@ export function getUpcomingWeekDays(lagosToday: string, count = 7): UpcomingWeek
   return days;
 }
 
-export function normalizeScheduleScope(raw?: unknown, referenceToday?: string): ScheduleScope {
+export function normalizeScheduleScope(raw?: unknown, referenceToday?: string, rawDates?: unknown): ScheduleScope {
+  const base =
+    referenceToday && ISO_DATE_SCOPE_REGEX.test(referenceToday)
+      ? referenceToday
+      : new Date().toISOString().slice(0, 10);
+  if (rawDates !== undefined && rawDates !== null) {
+    const parsedFromDates = parseScheduleDates(rawDates, undefined, base);
+    if (parsedFromDates.length > 0) {
+      return encodeScheduleScopeFromDates(parsedFromDates, base);
+    }
+  }
   const value = String(raw ?? '').trim().toLowerCase();
   if (value === 'today') return 'today';
   if (value === 'tomorrow') return 'tomorrow';
-  if (value === 'upcoming' || value === 'all') return 'all';
+  if (value === 'upcoming' || value === 'all' || !value) return 'all';
   if (ISO_DATE_SCOPE_REGEX.test(value)) return value;
+  if (value.includes(',') || Array.isArray(raw)) {
+    const parsedMulti = parseScheduleDates(raw, undefined, base);
+    if (parsedMulti.length > 0) {
+      return encodeScheduleScopeFromDates(parsedMulti, base);
+    }
+  }
   const weekdayIdx = WEEKDAY_ALIAS_MAP[value];
   if (weekdayIdx !== undefined) {
-    const base = referenceToday && ISO_DATE_SCOPE_REGEX.test(referenceToday)
-      ? referenceToday
-      : new Date().toISOString().slice(0, 10);
     const baseDate = new Date(`${base}T00:00:00Z`);
     if (!Number.isNaN(baseDate.getTime())) {
       const diff = (weekdayIdx - baseDate.getUTCDay() + 7) % 7;
@@ -2468,37 +2487,41 @@ export function resolveScheduleScopeTargetDate(scope: ScheduleScope, lagosToday:
   return null;
 }
 
-export function formatScheduleScopeLabel(scope: ScheduleScope): string {
-  if (scope === 'today') return "Today's Games";
-  if (scope === 'tomorrow') return "Tomorrow's Games";
-  if (scope === 'all') return 'Upcoming Games';
-  if (ISO_DATE_SCOPE_REGEX.test(scope)) {
-    const d = new Date(`${scope}T00:00:00Z`);
-    if (!Number.isNaN(d.getTime())) {
-      return `${WEEKDAY_SHORT_NAMES[d.getUTCDay()]}, ${MONTH_SHORT_NAMES[d.getUTCMonth()]} ${d.getUTCDate()}`;
-    }
-    return scope;
-  }
-  return 'Upcoming Games';
+export function resolveScheduleScopeTargetDates(
+  scope: ScheduleScope,
+  lagosToday: string,
+  rawDates?: unknown
+): string[] | null {
+  const parsed = parseScheduleDates(rawDates, scope, lagosToday);
+  return parsed.length > 0 ? parsed : null;
+}
+
+export function formatScheduleScopeLabel(scope: ScheduleScope, lagosToday?: string): string {
+  return formatMultiScheduleScopeLabel(scope, lagosToday);
 }
 
 function getScopeNotePhrase(scope: ScheduleScope): string {
   if (scope === 'today') return "today's ";
   if (scope === 'tomorrow') return "tomorrow's ";
-  if (ISO_DATE_SCOPE_REGEX.test(scope)) return `${formatScheduleScopeLabel(scope)} `;
+  if (ISO_DATE_SCOPE_REGEX.test(scope) || scope.includes(',')) {
+    return `${formatScheduleScopeLabel(scope)} `;
+  }
   return '';
 }
 
 function getScopeForPhrase(scope: ScheduleScope): string {
   if (scope === 'today') return " for today's games";
   if (scope === 'tomorrow') return " for tomorrow's games";
-  if (ISO_DATE_SCOPE_REGEX.test(scope)) return ` for ${formatScheduleScopeLabel(scope)}`;
+  if (ISO_DATE_SCOPE_REGEX.test(scope) || scope.includes(',')) {
+    return ` for ${formatScheduleScopeLabel(scope)}`;
+  }
   return '';
 }
 
 export interface AccumulatorSlipRequest {
   targetOdds: number;
   scheduleScope: ScheduleScope | 'upcoming';
+  dates?: string[];
   competition?: string | string[];
   competitions?: string[];
   riskMode: 'safe' | 'balanced';
@@ -2628,8 +2651,9 @@ export function buildTargetOddsSlip(
   req: AccumulatorSlipRequest
 ): AccumulatorSlipResult {
   const targetOdds = clamp(Number(req.targetOdds) || 2.0, 1.05, 5000);
-  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday);
-  const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
+  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday, req.dates);
+  const targetDates = resolveScheduleScopeTargetDates(scheduleScope, lagosToday, req.dates);
+  const targetDateSet = targetDates ? new Set(targetDates) : null;
   const riskMode = req.riskMode === 'balanced' ? 'balanced' : 'safe';
   const reduceRisk = Boolean(req.reduceRiskMoreSafeLegs);
   const compFilter = parseCompetitionFilter(req.competition, req.competitions);
@@ -2639,7 +2663,7 @@ export function buildTargetOddsSlip(
   const seenSlipMatchIds = new Set<string>();
   const pool = matches.filter((m) => {
     if (m.status !== 'LIVE' && m.status !== 'UPCOMING') return false;
-    if (targetDate && m.date !== targetDate) return false;
+    if (targetDateSet && !targetDateSet.has(m.date)) return false;
     if (!matchesCompetitionFilter(m, compFilter)) return false;
     if (excludedMatches.has(m.id)) return false;
     if (seenSlipMatchIds.has(m.id)) return false;
@@ -3156,6 +3180,7 @@ export interface GameTicketRequest {
   minSuccessRate: number;
   targetSuccessRate?: number;
   scheduleScope: ScheduleScope | 'upcoming';
+  dates?: string[];
   competition?: string | string[];
   competitions?: string[];
   variationSeed?: number;
@@ -3239,8 +3264,9 @@ export function buildGameTicket(
     ? 0
     : clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
   const minSuccessRate = targetSuccessRate;
-  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday);
-  const targetDate = resolveScheduleScopeTargetDate(scheduleScope, lagosToday);
+  const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday, req.dates);
+  const targetDates = resolveScheduleScopeTargetDates(scheduleScope, lagosToday, req.dates);
+  const targetDateSet = targetDates ? new Set(targetDates) : null;
   const compFilter = parseCompetitionFilter(req.competition, req.competitions);
   const variationSeed = Math.max(0, Math.floor(Number(req.variationSeed) || 0));
   const excludedMatches = new Set(req.excludedMatchIds || []);
@@ -3249,7 +3275,7 @@ export function buildGameTicket(
   const seenPoolMatchIds = new Set<string>();
   const pool = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
-    if (targetDate && match.date !== targetDate) return false;
+    if (targetDateSet && !targetDateSet.has(match.date)) return false;
     if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
     if (seenPoolMatchIds.has(match.id)) return false;
@@ -3266,7 +3292,7 @@ export function buildGameTicket(
 
   const unfilteredCompPoolCount = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
-    if (targetDate && match.date !== targetDate) return false;
+    if (targetDateSet && !targetDateSet.has(match.date)) return false;
     if (excludedMatches.has(match.id)) return false;
     return true;
   }).length;
