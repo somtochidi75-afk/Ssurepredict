@@ -84,7 +84,7 @@ describe('localSlipOcr deterministic slip parser', () => {
     assert.equal(brentfordLegs[0].decimalOdds, 1.18);
   });
 
-  it('refuses to show a misleading multiplied estimate when fewer than half of legs have readable odds', () => {
+  it('emits a non-blocking partial-odds warning without guessing when no explicit Total Odds line is present', () => {
     const partial = `
       10 Selections
       Team1 vs Team2
@@ -100,7 +100,9 @@ describe('localSlipOcr deterministic slip parser', () => {
     assert.equal(res.readable, true);
     assert.equal(res.totalOdds, null);
     assert.equal(res.totalOddsEstimated, false);
-    assert.match(res.note, /Only 2 of 10 legs had readable odds/i);
+    assert.equal(res.legCount, 10);
+    assert.equal(res.remixPattern?.legs.length, 4);
+    assert.match(res.note, /Partial odds read by OCR — confirm Target Total Odds below/i);
     assert.deepEqual(res.detectedMarkets, [
       'Over 1.5 Goals',
       'Double Chance 1X',
@@ -108,7 +110,7 @@ describe('localSlipOcr deterministic slip parser', () => {
     ]);
   });
 
-  it('handles Bet9ja-style OCR quirks (commas, l.43, stacked odds, estimated total odds)', () => {
+  it('handles Bet9ja-style OCR quirks (commas, l.43, stacked odds) without inventing Total Odds when absent', () => {
     const ocrSample = `
       Real Madrid v Valencia
       Over 2,5 Goals
@@ -120,10 +122,13 @@ describe('localSlipOcr deterministic slip parser', () => {
     `;
     const res = parseSlipOcrText(ocrSample, 'football');
     assert.equal(res.readable, true);
-    assert.equal(res.totalOddsEstimated, true);
-    // 1.43 * 1.18 * 1.38 = 2.3286... => 2.33
-    assert.equal(res.totalOdds, 2.33);
+    assert.equal(res.totalOdds, null);
+    assert.equal(res.totalOddsEstimated, false);
     assert.equal(res.legCount, 3);
+    assert.deepEqual(
+      res.remixPattern?.legs.map((l) => l.decimalOdds),
+      [1.43, 1.18, 1.38]
+    );
     assert.deepEqual(res.detectedMarkets, [
       'Over 2.5 Goals',
       'Draw No Bet',

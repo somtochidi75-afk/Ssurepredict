@@ -396,6 +396,7 @@ export default function TicketGeneratorSection({
   const [remixScanStatus, setRemixScanStatus] = useState<string>('');
   const [remixExtractError, setRemixExtractError] = useState<string | null>(null);
   const [remixExtractErrorCode, setRemixExtractErrorCode] = useState<string | null>(null);
+  const [remixPartialOddsWarning, setRemixPartialOddsWarning] = useState<string | null>(null);
   const [remixExtractNote, setRemixExtractNote] = useState<string | null>(null);
   const [remixDetectedLegs, setRemixDetectedLegs] = useState<string>('');
   const [remixDetectedMarkets, setRemixDetectedMarkets] = useState<string[]>([]);
@@ -607,6 +608,7 @@ export default function TicketGeneratorSection({
     setRemixScanStatus('');
     setRemixExtractError(null);
     setRemixExtractErrorCode(null);
+    setRemixPartialOddsWarning(null);
     setRemixExtractNote(null);
     setRemixDetectedLegs('');
     setRemixDetectedMarkets([]);
@@ -690,6 +692,7 @@ export default function TicketGeneratorSection({
       setRemixScanStatus('Preparing image…');
       setRemixExtractError(null);
       setRemixExtractErrorCode(null);
+      setRemixPartialOddsWarning(null);
       setRemixExtractNote(null);
       setRemixDetectedMarkets([]);
       setRemixPattern(null);
@@ -726,8 +729,8 @@ export default function TicketGeneratorSection({
         }
 
         if (!result.totalOdds) {
-          setRemixExtractErrorCode('TOTAL_ODDS_NOT_FOUND');
-          setRemixExtractError(result.note);
+          // Non-blocking warning: keep all detected legs, locked markets, and user's current Target Total Odds intact
+          setRemixPartialOddsWarning(result.note);
           return;
         }
 
@@ -1397,6 +1400,16 @@ export default function TicketGeneratorSection({
                     }}
                   />
                 </label>
+              )}
+
+              {remixPartialOddsWarning && !remixExtractError && (
+                <div
+                  role="status"
+                  className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-amber-200 text-[11px] flex items-start gap-2"
+                >
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-400 mt-0.5" />
+                  <p className="text-amber-200/95 leading-snug break-words">{remixPartialOddsWarning}</p>
+                </div>
               )}
 
               {remixExtractError && (

@@ -440,31 +440,17 @@ export function parseSlipOcrText(
   const detectedMarkets = Array.from(allowedStyleSet).map((s) => formatRemixMarketStyleLabel(s));
   const legCount = explicitLegCount || (legs.length > 0 ? legs.length : null);
 
-  // Only multiply individual leg odds as a fallback when NO explicit Total Odds line was found
-  let totalOdds: number | null = explicitTotalOdds;
-  let totalOddsEstimated = false;
-  let oddsWarning = '';
-
-  const legOddsValues = legs
-    .map((l) => l.decimalOdds)
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 1.01 && v <= 100);
-  const fallbackOddsList = legOddsValues.length > 0 ? legOddsValues : orphanLegOdds;
-
-  if (totalOdds !== null) {
-    totalOdds = Math.min(5000, Math.round(totalOdds * 100) / 100);
-  } else if (fallbackOddsList.length > 0) {
-    const denominator = legCount ?? fallbackOddsList.length;
-    const minRequired = Math.ceil(denominator / 2);
-    if (fallbackOddsList.length >= minRequired) {
-      const product = fallbackOddsList.reduce((acc, o) => acc * o, 1);
-      if (Number.isFinite(product) && product >= 1.05 && product <= 50000) {
-        totalOdds = Math.min(5000, Math.round(product * 100) / 100);
-        totalOddsEstimated = true;
-      }
-    } else {
-      oddsWarning = `Only ${fallbackOddsList.length} of ${denominator} legs had readable odds — please confirm Target Total Odds manually below.`;
-    }
-  }
+  // Only read an explicit Total / Combined Odds summary number from the OCR text.
+  // Never multiply partial per-leg odds into a misleading estimate when Total Odds wasn't readable.
+  const totalOdds: number | null =
+    explicitTotalOdds !== null
+      ? Math.min(5000, Math.round(explicitTotalOdds * 100) / 100)
+      : null;
+  const totalOddsEstimated = false;
+  const legOddsCount = legs.filter(
+    (l) => typeof l.decimalOdds === 'number' && Number.isFinite(l.decimalOdds) && l.decimalOdds >= 1.01
+  ).length;
+  const denominator = legCount ?? legs.length;
 
   const remixPattern: RemixPattern | null =
     allowedStyleSet.size > 0
@@ -479,13 +465,15 @@ export function parseSlipOcrText(
   const readable = totalOdds !== null || detectedMarkets.length > 0;
   let note = '';
   if (totalOdds !== null && detectedMarkets.length > 0) {
-    note = `${totalOddsEstimated ? 'Estimated' : 'Scanned'} ${totalOdds.toFixed(2)}x${legCount ? ` (${legCount} legs)` : ''} locally across exact markets: ${detectedMarkets.join(', ')}. Review or tweak below before generating.`;
+    note = `Scanned ${totalOdds.toFixed(2)}x${legCount ? ` (${legCount} legs)` : ''} locally across exact markets: ${detectedMarkets.join(', ')}. Review or tweak below before generating.`;
   } else if (totalOdds !== null) {
-    note = `${totalOddsEstimated ? 'Estimated' : 'Scanned'} ${totalOdds.toFixed(2)}x${legCount ? ` (${legCount} legs)` : ''} total odds locally. Add exact locked markets below if needed.`;
+    note = `Scanned ${totalOdds.toFixed(2)}x${legCount ? ` (${legCount} legs)` : ''} total odds locally. Add exact locked markets below if needed.`;
   } else if (detectedMarkets.length > 0) {
-    note =
-      oddsWarning ||
-      `Detected exact markets locally (${detectedMarkets.join(', ')}), but Total Odds looked blurry — enter Target Total Odds manually below.`;
+    const legSummary =
+      denominator > 0
+        ? ` Detected ${denominator} ${denominator === 1 ? 'leg' : 'legs'}${legOddsCount > 0 ? ` (${legOddsCount} with readable odds)` : ''} across ${detectedMarkets.join(', ')}.`
+        : ` Detected exact markets: ${detectedMarkets.join(', ')}.`;
+    note = `Partial odds read by OCR — confirm Target Total Odds below.${legSummary}`;
   } else {
     note = 'No clear odds or market names found in this screenshot. Enter Target Total Odds and lock exact markets manually below.';
   }
