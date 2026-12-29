@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
@@ -55,6 +55,7 @@ import {
   type RemixMarketStyle,
   type RemixPattern,
 } from '../utils/remixPattern';
+import { scanSlipImageLocally } from '../utils/localSlipOcr';
 
 const FOOTBALL_REMIX_MARKET_OPTIONS: RemixMarketStyle[] = [
   'HOME_WIN',
@@ -391,6 +392,8 @@ export default function TicketGeneratorSection({
   const [remixPreviewUrl, setRemixPreviewUrl] = useState<string | null>(null);
   const [remixFileName, setRemixFileName] = useState<string>('');
   const [remixExtracting, setRemixExtracting] = useState(false);
+  const [remixScanProgress, setRemixScanProgress] = useState<number>(0);
+  const [remixScanStatus, setRemixScanStatus] = useState<string>('');
   const [remixExtractError, setRemixExtractError] = useState<string | null>(null);
   const [remixExtractErrorCode, setRemixExtractErrorCode] = useState<string | null>(null);
   const [remixExtractNote, setRemixExtractNote] = useState<string | null>(null);
@@ -398,6 +401,7 @@ export default function TicketGeneratorSection({
   const [remixDetectedMarkets, setRemixDetectedMarkets] = useState<string[]>([]);
   const [remixPattern, setRemixPattern] = useState<RemixPattern | null>(null);
   const [remixMarketToAdd, setRemixMarketToAdd] = useState<RemixMarketStyle>('DOUBLE_CHANCE_1X');
+  const remixScanRunIdRef = useRef(0);
 
   const [matchSnapshots, setMatchSnapshots] = useState<Record<string, MatchSettlementSnapshot>>({});
   const [checkingOutcomes, setCheckingOutcomes] = useState(false);
@@ -586,6 +590,7 @@ export default function TicketGeneratorSection({
   }, [remixState.ticket]);
 
   const handleRemoveRemixImage = useCallback(() => {
+    remixScanRunIdRef.current += 1;
     setRemixPreviewUrl((prev) => {
       if (prev && prev.startsWith('blob:')) {
         try {
@@ -597,6 +602,9 @@ export default function TicketGeneratorSection({
       return null;
     });
     setRemixFileName('');
+    setRemixExtracting(false);
+    setRemixScanProgress(0);
+    setRemixScanStatus('');
     setRemixExtractError(null);
     setRemixExtractErrorCode(null);
     setRemixExtractNote(null);
@@ -655,14 +663,16 @@ export default function TicketGeneratorSection({
       if (!file) return;
       if (!file.type || !file.type.startsWith('image/')) {
         setRemixExtractErrorCode('UNSUPPORTED_IMAGE_FORMAT');
-        setRemixExtractError('Please choose a valid image file (PNG, JPG, WebP, or GIF).');
+        setRemixExtractError('Please choose a valid image file (PNG, JPG, or WebP).');
         return;
       }
-      if (file.size > 4 * 1024 * 1024) {
+      if (file.size > 15 * 1024 * 1024) {
         setRemixExtractErrorCode('PAYLOAD_TOO_LARGE');
-        setRemixExtractError('Image is larger than 4 MB. Please pick a smaller screenshot or enter Target Total Odds manually.');
+        setRemixExtractError('Image is larger than 15 MB. Please pick a smaller screenshot or enter Target Total Odds manually.');
         return;
       }
+
+      const runId = ++remixScanRunIdRef.current;
 
       setRemixPreviewUrl((prev) => {
         if (prev && prev.startsWith('blob:')) {
@@ -676,6 +686,8 @@ export default function TicketGeneratorSection({
       });
       setRemixFileName(file.name);
       setRemixExtracting(true);
+      setRemixScanProgress(5);
+      setRemixScanStatus('Preparing image…');
       setRemixExtractError(null);
       setRemixExtractErrorCode(null);
       setRemixExtractNote(null);
@@ -683,74 +695,57 @@ export default function TicketGeneratorSection({
       setRemixPattern(null);
 
       try {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error('Could not read the selected image.'));
-          reader.readAsDataURL(file);
+        const result = await scanSlipImageLocally(file, activeSport, (pct, statusLabel) => {
+          if (remixScanRunIdRef.current !== runId) return;
+          setRemixScanProgress(pct);
+          setRemixScanStatus(statusLabel);
         });
 
-        const res = await fetch('/api/ticket/remix-extract', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ imageBase64: dataUrl, mimeType: file.type }),
-        });
+        if (remixScanRunIdRef.current !== runId) return;
 
-        const ct = String(res.headers.get('content-type') || '').toLowerCase();
-        if (!ct.includes('application/json')) {
-          const rawBody = await res.text().catch(() => '');
-          const isHtml = /^\s*</.test(rawBody);
-          setRemixExtractErrorCode(`HTTP_${res.status || 0}_NON_JSON`);
-          setRemixExtractError(
-            isHtml
-              ? `Server returned an unexpected HTML response (HTTP ${res.status}). Check Render deployment logs or enter Target Total Odds and locked markets manually below.`
-              : `Server returned a non-JSON response (HTTP ${res.status}): ${rawBody.slice(0, 140) || 'Empty body'}`
-          );
-          return;
+        if (result.detectedMarkets.length > 0) {
+          setRemixDetectedMarkets(result.detectedMarkets);
         }
-        const data = await res.json();
-        if (Array.isArray(data?.detectedMarkets)) {
-          setRemixDetectedMarkets(data.detectedMarkets);
+        if (result.remixPattern) {
+          setRemixPattern(result.remixPattern);
         }
-        if (data?.remixPattern && typeof data.remixPattern === 'object') {
-          setRemixPattern(data.remixPattern as RemixPattern);
-        }
-        if (data?.legCount) {
-          setRemixDetectedLegs(String(data.legCount));
+        if (result.legCount) {
+          setRemixDetectedLegs(String(result.legCount));
         }
 
-        if (!res.ok || data?.ok === false || !data?.readable || !data?.totalOdds) {
-          setRemixExtractErrorCode(
-            typeof data?.errorCode === 'string' && data.errorCode.trim()
-              ? data.errorCode.trim()
-              : res.ok
-                ? 'SLIP_UNREADABLE'
-                : `HTTP_${res.status}`
-          );
-          setRemixExtractError(
-            data?.errorMessage ||
-              data?.error ||
-              'Could not extract odds clearly—please enter Target Total Odds and locked markets manually below.'
-          );
+        if (result.totalOdds) {
+          const extractedOdds = String(result.totalOdds);
+          setRemixState((prev) => ({ ...prev, targetOdds: extractedOdds }));
+          setBballRemixState((prev) => ({ ...prev, targetOdds: extractedOdds }));
+        }
+
+        if (!result.readable) {
+          setRemixExtractErrorCode('LOCAL_OCR_LOW_TEXT');
+          setRemixExtractError(result.note);
           return;
         }
 
-        const extractedOdds = String(data.totalOdds);
-        setRemixState((prev) => ({ ...prev, targetOdds: extractedOdds }));
-        setBballRemixState((prev) => ({ ...prev, targetOdds: extractedOdds }));
-        setRemixExtractNote(
-          data.note || `Extracted ${Number(data.totalOdds).toFixed(2)}x total odds. Review below and tap Generate Remix Slip.`
-        );
+        if (!result.totalOdds) {
+          setRemixExtractErrorCode('TOTAL_ODDS_NOT_FOUND');
+          setRemixExtractError(result.note);
+          return;
+        }
+
+        setRemixExtractNote(result.note);
       } catch (err: any) {
-        setRemixExtractErrorCode('NETWORK_ERROR');
+        if (remixScanRunIdRef.current !== runId) return;
+        setRemixExtractErrorCode('LOCAL_OCR_FAILED');
         setRemixExtractError(
-          err?.message || 'Could not reach /api/ticket/remix-extract—please enter Target Total Odds and locked markets manually below.'
+          err?.message ||
+            'Could not scan this slip image on your device—please enter Target Total Odds and locked markets manually below.'
         );
       } finally {
-        setRemixExtracting(false);
+        if (remixScanRunIdRef.current === runId) {
+          setRemixExtracting(false);
+        }
       }
     },
-    []
+    [activeSport]
   );
 
   const allTrackedMatchIds = useMemo(() => {
@@ -1322,7 +1317,7 @@ export default function TicketGeneratorSection({
                 <label className="text-xs font-semibold text-zinc-200">
                   1. Upload Winning Slip Image
                 </label>
-                <span className="text-[10px] text-zinc-500 font-mono">Max 4 MB</span>
+                <span className="text-[10px] text-fuchsia-300 font-semibold">On-device OCR</span>
               </div>
 
               {remixPreviewUrl ? (
@@ -1337,9 +1332,22 @@ export default function TicketGeneratorSection({
                       {remixFileName || 'Slip image'}
                     </div>
                     {remixExtracting ? (
-                      <div className="flex items-center gap-1.5 text-[11px] text-fuchsia-300">
-                        <Activity className="w-3.5 h-3.5 animate-spin" />
-                        <span>Scanning slip odds...</span>
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-fuchsia-300">
+                          <span className="inline-flex items-center gap-1.5 truncate">
+                            <Activity className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            <span className="truncate">{remixScanStatus || 'Scanning slip locally…'}</span>
+                          </span>
+                          <span className="font-mono font-bold text-fuchsia-200 shrink-0">
+                            {remixScanProgress}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-fuchsia-500 to-indigo-400 transition-all duration-200"
+                            style={{ width: `${Math.max(4, Math.min(100, remixScanProgress))}%` }}
+                          />
+                        </div>
                       </div>
                     ) : remixExtractNote ? (
                       <div className="text-[11px] text-emerald-300 leading-snug">{remixExtractNote}</div>
@@ -1376,7 +1384,7 @@ export default function TicketGeneratorSection({
                     Tap to upload slip screenshot
                   </span>
                   <span className="text-[10px] text-zinc-400">
-                    PNG, JPG, WebP, or GIF — extracts total odds &amp; legs
+                    PNG, JPG, or WebP — scanned locally on your device (no API key needed)
                   </span>
                   <input
                     type="file"

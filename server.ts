@@ -2783,27 +2783,20 @@ const ALLOWED_REMIX_IMAGE_MIMES = new Set([
   'image/webp',
 ]);
 
-const DEFAULT_REMIX_EXTRACT_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'gemini-3.5-flash-lite',
-];
-const REMIX_EXTRACT_TIMEOUT_MS = 20_000;
+const DEFAULT_REMIX_EXTRACT_MODEL = 'gemini-3.5-flash-lite';
+const REMIX_EXTRACT_TIMEOUT_MS = 12_000;
+const AI_HEALTH_TIMEOUT_MS = 5_000;
 
-function getRemixExtractModels(): string[] {
-  const configuredList = process.env.GEMINI_REMIX_MODELS?.trim();
-  if (configuredList) {
-    const parsed = configuredList
-      .split(',')
-      .map((m) => m.trim())
-      .filter(Boolean);
-    if (parsed.length > 0) return Array.from(new Set(parsed));
-  }
+function getRemixExtractModel(): string {
+  const explicit = process.env.GEMINI_REMIX_MODEL?.trim();
+  if (explicit) return explicit;
   const singleOverride = process.env.GEMINI_MODEL?.trim();
-  if (singleOverride) {
-    return Array.from(new Set([singleOverride, ...DEFAULT_REMIX_EXTRACT_MODELS]));
-  }
-  return [...DEFAULT_REMIX_EXTRACT_MODELS];
+  if (singleOverride) return singleOverride;
+  const firstFromList = process.env.GEMINI_REMIX_MODELS?.split(',')
+    .map((m) => m.trim())
+    .find(Boolean);
+  if (firstFromList) return firstFromList;
+  return DEFAULT_REMIX_EXTRACT_MODEL;
 }
 
 function stripDataUrlPrefix(raw: string): { mimeType: string; base64: string } {
@@ -2821,41 +2814,6 @@ function stripDataUrlPrefix(raw: string): { mimeType: string; base64: string } {
   };
 }
 
-function shouldRetryRemixModel(err: any): boolean {
-  if (err?.message === 'GEMINI_TIMEOUT' || err?.name === 'AbortError') return false;
-  const upstreamStatus = extractUpstreamStatus(err);
-  const lower = redactSensitiveText(err?.message || err?.error?.message || '').toLowerCase();
-
-  // Never retry on auth, quota, or payload size errors
-  if (
-    upstreamStatus === 401 ||
-    upstreamStatus === 403 ||
-    upstreamStatus === 413 ||
-    upstreamStatus === 429 ||
-    lower.includes('api key not valid') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('invalid api key') ||
-    lower.includes('unauthenticated') ||
-    lower.includes('permission_denied') ||
-    lower.includes('permission denied') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota')
-  ) {
-    return false;
-  }
-
-  return (
-    upstreamStatus === 400 ||
-    upstreamStatus === 404 ||
-    lower.includes('not_found') ||
-    lower.includes('not found') ||
-    lower.includes('no longer available') ||
-    lower.includes('unknown model') ||
-    lower.includes('invalid_argument') ||
-    lower.includes('unsupported')
-  );
-}
-
 function parseJsonResponseText(rawText: string): any {
   const cleaned = rawText
     .replace(/^```(?:json)?\s*/i, '')
@@ -2864,25 +2822,34 @@ function parseJsonResponseText(rawText: string): any {
   return JSON.parse(cleaned);
 }
 
-function getGeminiServerClient(): { client: GoogleGenAI; keySource: string } | null {
-  const candidates: Array<{ name: string; value: string | undefined }> = [
-    { name: 'GEMINI_API_KEY', value: process.env.GEMINI_API_KEY },
-    { name: 'GOOGLE_API_KEY', value: process.env.GOOGLE_API_KEY },
-    { name: 'GOOGLE_GENAI_API_KEY', value: process.env.GOOGLE_GENAI_API_KEY },
-  ];
-  for (const candidate of candidates) {
-    const trimmed = candidate.value?.trim();
-    if (trimmed) {
-      return {
-        client: new GoogleGenAI({
-          apiKey: trimmed,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        }),
-        keySource: candidate.name,
-      };
-    }
-  }
-  return null;
+function maskApiKey(key: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) return 'empty';
+  if (trimmed.length <= 8) return '***';
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+
+function getGeminiServerClient(): { client: GoogleGenAI; keySource: string; keyPreview: string } | null {
+  const geminiRaw = (process.env.GEMINI_API_KEY || '').trim();
+  const googleRaw = (process.env.GOOGLE_API_KEY || '').trim();
+  const genaiRaw = (process.env.GOOGLE_GENAI_API_KEY || '').trim();
+  const apiKey = (geminiRaw || googleRaw || genaiRaw || '').trim();
+  if (!apiKey) return null;
+
+  const keySource = geminiRaw
+    ? 'GEMINI_API_KEY'
+    : googleRaw
+      ? 'GOOGLE_API_KEY'
+      : 'GOOGLE_GENAI_API_KEY';
+
+  return {
+    client: new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    }),
+    keySource,
+    keyPreview: maskApiKey(apiKey),
+  };
 }
 
 function redactSensitiveText(input: unknown): string {
@@ -3118,12 +3085,85 @@ const remixExtractCache = new Map<string, { payload: Record<string, unknown>; ex
 const REMIX_CACHE_TTL_MS = 15 * 60 * 1000;
 const REMIX_CACHE_MAX_ENTRIES = 50;
 
+app.get('/api/health/ai', async (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const startedAt = Date.now();
+  const model = getRemixExtractModel();
+  const gemini = getGeminiServerClient();
+
+  if (!gemini) {
+    return res.status(503).json({
+      ok: false,
+      keyConfigured: false,
+      keySource: 'none',
+      model,
+      timeoutMs: AI_HEALTH_TIMEOUT_MS,
+      latencyMs: Date.now() - startedAt,
+      errorCode: 'MISSING_API_KEY',
+      errorMessage: 'AI API key is not configured on the server (checked GEMINI_API_KEY, GOOGLE_API_KEY, GOOGLE_GENAI_API_KEY).',
+    });
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), AI_HEALTH_TIMEOUT_MS);
+
+  try {
+    const modelInfo = await aiModelsGetWithSignal(gemini.client, model, controller.signal);
+    return res.status(200).json({
+      ok: true,
+      keyConfigured: true,
+      keySource: gemini.keySource,
+      model,
+      resolvedModel: modelInfo?.name || model,
+      timeoutMs: AI_HEALTH_TIMEOUT_MS,
+      latencyMs: Date.now() - startedAt,
+    });
+  } catch (err: any) {
+    const isAbort = controller.signal.aborted || err?.name === 'AbortError';
+    const classified = classifyRemixExtractError(
+      isAbort ? new Error('GEMINI_TIMEOUT') : err,
+      model
+    );
+    console.error('[GET /api/health/ai] Health check failed:', {
+      errorCode: classified.errorCode,
+      status: classified.status,
+      upstreamStatus: classified.upstreamStatus,
+      model,
+      keySource: gemini.keySource,
+      keyPreview: gemini.keyPreview,
+      message: classified.rawMessage,
+    });
+    return res.status(classified.status).json({
+      ok: false,
+      keyConfigured: true,
+      keySource: gemini.keySource,
+      model,
+      timeoutMs: AI_HEALTH_TIMEOUT_MS,
+      latencyMs: Date.now() - startedAt,
+      errorCode: classified.errorCode,
+      errorMessage: classified.errorMessage,
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+});
+
+async function aiModelsGetWithSignal(
+  client: GoogleGenAI,
+  model: string,
+  abortSignal: AbortSignal
+) {
+  return client.models.get({
+    model,
+    config: { abortSignal },
+  });
+}
+
 app.post('/api/ticket/remix-extract', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   let activeKeySource = 'none';
-  const remixModels = getRemixExtractModels();
-  let activeModel = remixModels[0] || DEFAULT_REMIX_EXTRACT_MODELS[0];
-  const attemptedModels: string[] = [];
+  let activeKeyPreview = 'none';
+  const activeModel = getRemixExtractModel();
 
   const respondError = (
     status: number,
@@ -3223,7 +3263,7 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
       console.error('[POST /api/ticket/remix-extract] Missing AI API key:', {
         errorCode: 'MISSING_API_KEY',
         status: 503,
-        models: remixModels,
+        model: activeModel,
         checkedEnvVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY'],
       });
       return respondError(
@@ -3233,6 +3273,14 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
       );
     }
     activeKeySource = gemini.keySource;
+    activeKeyPreview = gemini.keyPreview;
+    console.info('[POST /api/ticket/remix-extract] Using AI API key:', {
+      keySource: activeKeySource,
+      keyPreview: activeKeyPreview,
+      model: activeModel,
+      timeoutMs: REMIX_EXTRACT_TIMEOUT_MS,
+      imageBytes: imageBuffer.length,
+    });
     const ai = gemini.client;
 
     const extractionPrompt =
@@ -3259,83 +3307,50 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
       '3. Do NOT invent markets or legs not clearly visible on the slip. Do NOT output "CORNERS", "CARDS", or "HANDICAP" unless literally shown on the slip.\n' +
       '4. If total odds are unreadable or absent, set "readable": false and "totalOdds": null.';
 
-    const deadline = Date.now() + REMIX_EXTRACT_TIMEOUT_MS;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REMIX_EXTRACT_TIMEOUT_MS);
     let rawText = '';
-    let lastError: any = null;
 
-    for (let i = 0; i < remixModels.length; i++) {
-      const candidateModel = remixModels[i];
-      activeModel = candidateModel;
-      attemptedModels.push(candidateModel);
-
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) {
-        lastError = new Error('GEMINI_TIMEOUT');
-        break;
-      }
-
-      let timeoutId: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), remainingMs);
-      });
-
-      try {
-        const result = await Promise.race([
-          ai.models.generateContent({
-            model: candidateModel,
-            contents: [
+    try {
+      const result = await ai.models.generateContent({
+        model: activeModel,
+        contents: [
+          {
+            role: 'user',
+            parts: [
               {
-                role: 'user',
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: finalMime,
-                      data: cleanBase64,
-                    },
-                  },
-                  {
-                    text: extractionPrompt,
-                  },
-                ],
+                inlineData: {
+                  mimeType: finalMime,
+                  data: cleanBase64,
+                },
+              },
+              {
+                text: extractionPrompt,
               },
             ],
-            config: {
-              responseMimeType: 'application/json',
-            },
-          }),
-          timeoutPromise,
-        ]);
+          },
+        ],
+        config: {
+          responseMimeType: 'application/json',
+          abortSignal: controller.signal,
+        },
+      });
 
-        const fallbackParts = result?.candidates?.[0]?.content?.parts;
-        const joinedPartText = Array.isArray(fallbackParts)
-          ? fallbackParts
-              .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-              .join('')
-              .trim()
-          : '';
-        rawText = (result?.text?.trim() || joinedPartText || '').trim();
-        lastError = null;
-        break;
-      } catch (modelErr: any) {
-        lastError = modelErr;
-        const hasFallback = i < remixModels.length - 1;
-        if (hasFallback && shouldRetryRemixModel(modelErr)) {
-          console.warn('[POST /api/ticket/remix-extract] Retrying with fallback model:', {
-            failedModel: candidateModel,
-            nextModel: remixModels[i + 1],
-            status: extractUpstreamStatus(modelErr),
-            message: redactSensitiveText(modelErr?.message || modelErr),
-          });
-          continue;
-        }
-        throw modelErr;
-      } finally {
-        if (timeoutId) clearTimeout(timeoutId);
+      const fallbackParts = result?.candidates?.[0]?.content?.parts;
+      const joinedPartText = Array.isArray(fallbackParts)
+        ? fallbackParts
+            .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+            .join('')
+            .trim()
+        : '';
+      rawText = (result?.text?.trim() || joinedPartText || '').trim();
+    } catch (callErr: any) {
+      if (controller.signal.aborted || callErr?.name === 'AbortError') {
+        throw new Error('GEMINI_TIMEOUT');
       }
-    }
-
-    if (lastError) {
-      throw lastError;
+      throw callErr;
+    } finally {
+      clearTimeout(timeoutId);
     }
 
     if (!rawText) {
@@ -3343,8 +3358,8 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
         errorCode: 'EMPTY_MODEL_OUTPUT',
         status: 422,
         model: activeModel,
-        attemptedModels,
         keySource: activeKeySource,
+        keyPreview: activeKeyPreview,
       });
       return respondError(
         422,
@@ -3361,8 +3376,8 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
         errorCode: 'INVALID_MODEL_JSON',
         status: 422,
         model: activeModel,
-        attemptedModels,
         keySource: activeKeySource,
+        keyPreview: activeKeyPreview,
         message: parseErr?.message,
       });
       return respondError(
@@ -3505,8 +3520,8 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
       status: classified.status,
       upstreamStatus: classified.upstreamStatus,
       model: activeModel,
-      attemptedModels,
       keySource: activeKeySource,
+      keyPreview: activeKeyPreview,
       code: err?.code,
       name: err?.name,
       message: classified.rawMessage,
