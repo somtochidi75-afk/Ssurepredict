@@ -7,13 +7,13 @@ describe('localSlipOcr deterministic slip parser', () => {
     const ocrSample = `
       Multiple (4)
       Arsenal vs Chelsea
-      Over 1.5 Goals 1.24
+      Over 1.5 Goals @ 1.24
       Liverpool vs Everton
-      Double Chance 1X 1.18
+      Double Chance 1X @1.18
       Barcelona vs Sevilla
-      1X2 - 1UP 1.32
+      1X2 - 1UP 1 . 32
       Inter vs Milan
-      BTTS - Yes 1.65
+      BTTS - Yes 1.65x
       Total Odds 3.19
       Stake ₦500.00
       Potential Win ₦1,595.00
@@ -37,10 +37,75 @@ describe('localSlipOcr deterministic slip parser', () => {
       'BTTS_YES',
     ]);
     assert.equal(res.remixPattern?.originalMatches.length, 4);
+    assert.equal(res.remixPattern?.legs.length, 4);
+    assert.deepEqual(
+      res.remixPattern?.legs.map((l) => l.decimalOdds),
+      [1.24, 1.18, 1.32, 1.65]
+    );
     // Must never invent corners, cards, or handicap
     assert.ok(!res.remixPattern?.allowedMarketStyles.includes('CORNERS'));
     assert.ok(!res.remixPattern?.allowedMarketStyles.includes('CARDS'));
     assert.ok(!res.remixPattern?.allowedMarketStyles.includes('HANDICAP'));
+  });
+
+  it('deduplicates repeated fixture lines (1 leg per match) and reads explicit Total Odds 14.83 on a 20-leg slip', () => {
+    const lines = ['Accumulator (20)', 'Total Odds 14.83'];
+    for (let i = 1; i <= 20; i++) {
+      const home = `ClubA${i}`;
+      const away = `ClubB${i}`;
+      if (i === 1) {
+        lines.push('Brentford vs Newcastle');
+        lines.push('1X2 - 1UP');
+        lines.push('brentford vs. newcastle');
+        lines.push('1X2 - 1UP @ 1.18');
+      } else {
+        lines.push(`${home} vs ${away}`);
+        lines.push(i % 2 === 0 ? `Over 1.5 Goals @1.14` : `Double Chance 1X 1 . 15`);
+        // Repeat the same match row to simulate OCR duplicating header/summary lines
+        lines.push(`${home} vs ${away}`);
+        lines.push(i % 2 === 0 ? `Over 1.5 Goals` : `Double Chance 1X`);
+      }
+    }
+    lines.push('Stake ₦1000.00');
+    lines.push('Potential Win ₦14,830.00');
+
+    const res = parseSlipOcrText(lines.join('\n'), 'football');
+    assert.equal(res.readable, true);
+    assert.equal(res.totalOdds, 14.83);
+    assert.equal(res.totalOddsEstimated, false);
+    assert.equal(res.legCount, 20);
+    assert.equal(res.remixPattern?.legs.length, 20);
+    assert.equal(res.remixPattern?.originalMatches.length, 20);
+    // Ensure Brentford vs Newcastle kept its @ 1.18 odds without creating a duplicate leg
+    const brentfordLegs = (res.remixPattern?.legs || []).filter((l) =>
+      String(l.originalMatch || '').toLowerCase().includes('brentford')
+    );
+    assert.equal(brentfordLegs.length, 1);
+    assert.equal(brentfordLegs[0].decimalOdds, 1.18);
+  });
+
+  it('refuses to show a misleading multiplied estimate when fewer than half of legs have readable odds', () => {
+    const partial = `
+      10 Selections
+      Team1 vs Team2
+      Over 1.5 Goals @1.18
+      Team3 vs Team4
+      Over 1.5 Goals 1.20x
+      Team5 vs Team6
+      Double Chance 1X
+      Team7 vs Team8
+      Double Chance X2
+    `;
+    const res = parseSlipOcrText(partial, 'football');
+    assert.equal(res.readable, true);
+    assert.equal(res.totalOdds, null);
+    assert.equal(res.totalOddsEstimated, false);
+    assert.match(res.note, /Only 2 of 10 legs had readable odds/i);
+    assert.deepEqual(res.detectedMarkets, [
+      'Over 1.5 Goals',
+      'Double Chance 1X',
+      'Double Chance X2',
+    ]);
   });
 
   it('handles Bet9ja-style OCR quirks (commas, l.43, stacked odds, estimated total odds)', () => {
@@ -64,6 +129,18 @@ describe('localSlipOcr deterministic slip parser', () => {
       'Draw No Bet',
       'Under 3.5 Goals',
     ]);
+  });
+
+  it('reads stacked Total Odds lines even when labeled "Odds" or "Combined Odds"', () => {
+    const ocrSample = `
+      Arsenal vs Fulham
+      Over 1.5 Goals @1.19
+      Combined Odds
+      14.83x
+    `;
+    const res = parseSlipOcrText(ocrSample, 'football');
+    assert.equal(res.totalOdds, 14.83);
+    assert.equal(res.totalOddsEstimated, false);
   });
 
   it('distinguishes Double Chance 1X/X2/12, Home Win/Away Win, and BTTS Yes/No strictly', () => {

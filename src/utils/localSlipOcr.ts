@@ -20,14 +20,16 @@ export interface LocalSlipParseResult {
 const MONEY_OR_SUMMARY_RE =
   /\b(stake|payout|potential\s*win|possible\s*win|to\s*win|total\s*return|est\.?\s*return|max\s*win|balance|deposit|bonus|tax|winnings?|cash\s*out|ticket\s*id|booking\s*code|share\s*code)\b|[₦$€£]\s*\d/i;
 
-const TOTAL_ODDS_LABEL_RE =
-  /\b(total\s*odds?|combined\s*odds?|odds?\s*total|overall\s*odds?|est\.?\s*odds?|accum(?:ulated|ulator)?\s*odds?|max\s*odds?|total\s*odd)\b/i;
+const HIGH_PRIORITY_TOTAL_ODDS_RE =
+  /\b(total\s*odds?|combined\s*odds?|odds?\s*total|overall\s*odds?|est\.?\s*odds?|accum(?:ulated|ulator)?(?:\s*odds?)?|max\s*odds?|total\s*odd|acca\s*odds?)\b/i;
+
+const BARE_ODDS_LABEL_RE = /(?:^|\s)odds\s*(?:[:=@-]|$)/i;
 
 const LEG_COUNT_RE =
-  /\b(\d{1,2})\s*(?:selections?|events?|legs?|matches?|picks?|games?|folds?)\b|\b(?:multiple|accumulator|acca)\s*\(\s*(\d{1,2})\s*\)/i;
+  /\b(\d{1,2})\s*(?:selections?|events?|legs?|matches?|picks?|games?|folds?)\b|\b(?:multiple|accumulator|acca)\s*\(\s*(\d{1,2})\s*\)|\btotal\s*(?:selections?|events?|legs?)\s*[:=-]?\s*(\d{1,2})\b/i;
 
 const FIXTURE_RE =
-  /([A-Za-z][A-Za-z0-9.'&\-\s]{1,34}?)\s+(?:vs\.?|v\.?|-)\s+([A-Za-z][A-Za-z0-9.'&\-\s]{1,34}?)(?=$|\s*\||\s{2,}|\s+\d{1,2}\.\d{2})/;
+  /([A-Za-z][A-Za-z0-9.'&\-\s]{1,34}?)\s+(?:vs\.?|v\.?|-)\s+([A-Za-z][A-Za-z0-9.'&\-\s]{1,34}?)(?=$|\s*\||\s*@|\s{2,}|\s+\d{1,2}\.\d{2})/;
 
 const BASKETBALL_STYLES = new Set<RemixMarketStyle>([
   'MONEYLINE_HOME',
@@ -50,10 +52,13 @@ function normalizeOcrLine(raw: string): string {
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
-    .replace(/\b[lI|]\s*[.,]\s*(\d{1,2})\b/g, '1.$1')
-    .replace(/\b[Oo]\s*[.,]\s*([05])\b/g, '0.$1')
-    .replace(/(\d)\s*,\s*(\d{1,2})\b/g, '$1.$2')
-    .replace(/(\d)\s*\.\s*(\d{2})\b/g, '$1.$2')
+    // Fix common OCR digit confusions inside decimal odds (e.g., "l.43", "I.18", "1 . 18", "1,43")
+    .replace(/(^|[\s@])[lI|]\s*[.,]\s*(\d)\s*(\d)\b/g, '$11.$2$3')
+    .replace(/(^|[\s@])[Oo]\s*[.,]\s*([05])\b/g, '$10.$2')
+    .replace(/(\d)\s*,\s*(\d{1,2})(?=x?\b|\s|$)/gi, '$1.$2')
+    .replace(/(\d)\s*\.\s*(\d)\s+(\d)(?=x?\b|\s|$)/gi, '$1.$2$3')
+    .replace(/(\d)\s*\.\s*(\d{1,2})(?=x?\b|\s|$)/gi, '$1.$2')
+    .replace(/@\s+/g, '@')
     .replace(/\b1\s+X\b/gi, '1X')
     .replace(/\bX\s+2\b/gi, 'X2')
     .replace(/\b1\s+UP\b/gi, '1UP')
@@ -63,11 +68,20 @@ function normalizeOcrLine(raw: string): string {
     .trim();
 }
 
+function normalizeFixtureKey(fixture: string): string {
+  return fixture
+    .toLowerCase()
+    .replace(/\b(?:vs\.?|v\.?)\b/g, 'vs')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function isLikelyFixtureText(home: string, away: string): boolean {
   const combined = `${home} ${away}`.toLowerCase();
   if (home.trim().length < 2 || away.trim().length < 2) return false;
   if (
-    /\b(over|under|btts|gg|ng|double\s*chance|draw\s*no\s*bet|full\s*time|half\s*time|1x2|moneyline|spread|total|odds?|stake|payout|selection|result|won|lost|settled|pending|live|goals?|points?|corners?|cards?|handicap)\b/i.test(
+    /\b(over|under|btts|gg|ng|double\s*chance|draw\s*no\s*bet|full\s*time|half\s*time|1x2|1up|2up|moneyline|spread|total|odds?|stake|payout|selection|result|won|lost|settled|pending|live|goals?|points?|corners?|cards?|handicap|accumulator|multiple)\b/i.test(
       combined
     )
   ) {
@@ -87,18 +101,19 @@ function extractFixtureFromLine(line: string): string | null {
 
 function extractDecimalOddsCandidates(line: string, options?: { allowLarge?: boolean }): number[] {
   const allowLarge = Boolean(options?.allowLarge);
-  // Strip explicit goal/point line tokens (e.g., "Over 1.5", "Under 3.5", "O 2.5") and times ("19:30")
+  // Strip explicit goal/point line tokens (e.g., "Over 1.5", "Under 3.5", "O 2.5"), dates, and times
   const scrubbed = line
     .replace(/\b(?:over|under|o|u)\s*[0-9]+(?:\.[0-9]+)?(?:\s*goals?)?/gi, ' ')
     .replace(/\b(?:spread|line|hcp|ah|eh)\s*[+-]?[0-9]+(?:\.[0-9]+)?/gi, ' ')
     .replace(/\b\d{1,2}:\d{2}\b/g, ' ')
-    .replace(/\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g, ' ')
-    .replace(/@\s*/g, ' ');
+    .replace(/\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b/g, ' ');
 
-  const matches = scrubbed.match(/\b(\d{1,4}\.\d{2})\b/g) || [];
+  // Catch SportyBet "@1.18", "@ 1.43", "1.20x", and standard decimal odds "1.43" / "14.83"
+  const pattern = /(?:@\s*)?(\d{1,4}\.\d{2})(?:x\b|\b)/gi;
   const results: number[] = [];
-  for (const token of matches) {
-    const val = Number(token);
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(scrubbed)) !== null) {
+    const val = Number(match[1]);
     if (!Number.isFinite(val)) continue;
     if (allowLarge) {
       if (val >= 1.05 && val <= 50000) results.push(Math.round(val * 100) / 100);
@@ -107,6 +122,45 @@ function extractDecimalOddsCandidates(line: string, options?: { allowLarge?: boo
     }
   }
   return results;
+}
+
+function extractExplicitTotalOdds(lines: string[]): number | null {
+  let highPriorityTotal: number | null = null;
+  let bareOddsCandidate: number | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (MONEY_OR_SUMMARY_RE.test(line)) continue;
+
+    const isHighPriority = HIGH_PRIORITY_TOTAL_ODDS_RE.test(line);
+    const isBareOdds = !isHighPriority && BARE_ODDS_LABEL_RE.test(line);
+    if (!isHighPriority && !isBareOdds) continue;
+
+    // Collect decimals on the same line, or on the next 1-2 lines if label is stacked
+    let candidates = extractDecimalOddsCandidates(line, { allowLarge: true });
+    if (candidates.length === 0) {
+      for (let offset = 1; offset <= 2 && i + offset < lines.length; offset++) {
+        const nextLine = lines[i + offset];
+        if (MONEY_OR_SUMMARY_RE.test(nextLine)) break;
+        if (extractFixtureFromLine(nextLine)) break;
+        const nextCandidates = extractDecimalOddsCandidates(nextLine, { allowLarge: true });
+        if (nextCandidates.length > 0) {
+          candidates = nextCandidates;
+          break;
+        }
+      }
+    }
+
+    if (candidates.length === 0) continue;
+    const picked = candidates[candidates.length - 1];
+    if (isHighPriority) {
+      highPriorityTotal = picked;
+    } else if (picked >= 1.05 && (bareOddsCandidate === null || picked > bareOddsCandidate)) {
+      bareOddsCandidate = picked;
+    }
+  }
+
+  return highPriorityTotal ?? bareOddsCandidate;
 }
 
 function detectMarketStylesInLine(line: string, sport: 'football' | 'basketball'): RemixMarketStyle[] {
@@ -190,33 +244,40 @@ function detectMarketStylesInLine(line: string, sport: 'football' | 'basketball'
     else if (val >= 4.0) add('UNDER_4_5');
   }
 
-  // Standalone Home Win / Away Win / Draw (avoid false positives on generic words)
-  if (/\bHOME\s*(?:TEAM\s*)?WIN\b/i.test(line)) {
-    add('HOME_WIN');
-  } else if (/\bAWAY\s*(?:TEAM\s*)?WIN\b/i.test(line)) {
-    add('AWAY_WIN');
-  } else if (/\b(?:1X2|FULL\s*TIME|MATCH\s*RESULT|3[\s-]*WAY)\b/i.test(line)) {
-    if (/\bHOME\b/i.test(line) && !/\bOR\s*DRAW\b/i.test(line)) add('HOME_WIN');
-    else if (/\bAWAY\b/i.test(line) && !/\bOR\s*DRAW\b/i.test(line)) add('AWAY_WIN');
-    else if (/\bDRAW\b/i.test(line) && !/\bDRAW\s*NO\s*BET\b/i.test(line) && !/\bOR\s*DRAW\b/i.test(line)) {
-      add('DRAW');
-    } else if (/(?:1X2|FULL\s*TIME|MATCH\s*RESULT)\s*[:\-|]?\s*1\b/i.test(line)) {
+  // Standalone Home Win / Away Win / Draw (avoid false positives when 1UP/2UP already matched)
+  if (!styles.includes('EARLY_PAYOUT_1UP') && !styles.includes('EARLY_PAYOUT_2UP')) {
+    if (/\bHOME\s*(?:TEAM\s*)?WIN\b/i.test(line)) {
       add('HOME_WIN');
-    } else if (/(?:1X2|FULL\s*TIME|MATCH\s*RESULT)\s*[:\-|]?\s*2\b/i.test(line)) {
+    } else if (/\bAWAY\s*(?:TEAM\s*)?WIN\b/i.test(line)) {
       add('AWAY_WIN');
-    } else if (/(?:1X2|FULL\s*TIME|MATCH\s*RESULT)\s*[:\-|]?\s*X\b/i.test(line)) {
+    } else if (/\b(?:1X2|FULL\s*TIME|MATCH\s*RESULT|3[\s-]*WAY)\b/i.test(line)) {
+      if (/\bHOME\b/i.test(line) && !/\bOR\s*DRAW\b/i.test(line)) add('HOME_WIN');
+      else if (/\bAWAY\b/i.test(line) && !/\bOR\s*DRAW\b/i.test(line)) add('AWAY_WIN');
+      else if (/\bDRAW\b/i.test(line) && !/\bDRAW\s*NO\s*BET\b/i.test(line) && !/\bOR\s*DRAW\b/i.test(line)) {
+        add('DRAW');
+      } else if (/(?:1X2|FULL\s*TIME|MATCH\s*RESULT)\s*[:\-|]?\s*1\b/i.test(line)) {
+        add('HOME_WIN');
+      } else if (/(?:1X2|FULL\s*TIME|MATCH\s*RESULT)\s*[:\-|]?\s*2\b/i.test(line)) {
+        add('AWAY_WIN');
+      } else if (/(?:1X2|FULL\s*TIME|MATCH\s*RESULT)\s*[:\-|]?\s*X\b/i.test(line)) {
+        add('DRAW');
+      }
+    } else if (/^\s*(?:DRAW|X)\s+(?:@?\d{1,2}\.\d{2}x?)\s*$/i.test(line)) {
       add('DRAW');
+    } else if (/^\s*HOME\s+(?:@?\d{1,2}\.\d{2}x?)\s*$/i.test(line)) {
+      add('HOME_WIN');
+    } else if (/^\s*AWAY\s+(?:@?\d{1,2}\.\d{2}x?)\s*$/i.test(line)) {
+      add('AWAY_WIN');
     }
-  } else if (/^\s*(?:DRAW|X)\s+(?:\d{1,2}\.\d{2})\s*$/i.test(line)) {
-    add('DRAW');
-  } else if (/^\s*HOME\s+(?:\d{1,2}\.\d{2})\s*$/i.test(line)) {
-    add('HOME_WIN');
-  } else if (/^\s*AWAY\s+(?:\d{1,2}\.\d{2})\s*$/i.test(line)) {
-    add('AWAY_WIN');
   }
 
   // Fallback check via canonical normalizer for compact market strings like "GG - Yes"
-  if (styles.length === 0 && !TOTAL_ODDS_LABEL_RE.test(line) && !MONEY_OR_SUMMARY_RE.test(line)) {
+  if (
+    styles.length === 0 &&
+    !HIGH_PRIORITY_TOTAL_ODDS_RE.test(line) &&
+    !BARE_ODDS_LABEL_RE.test(line) &&
+    !MONEY_OR_SUMMARY_RE.test(line)
+  ) {
     const isMarketLine =
       /\b(OVER|UNDER|DOUBLE\s*CHANCE|DRAW\s*NO\s*BET|BTTS|HOME\s*WIN|AWAY\s*WIN|1UP|2UP|1X|X2)\b/i.test(line);
     if (isMarketLine) {
@@ -242,7 +303,9 @@ function extractLineNumberForStyle(line: string, style: RemixMarketStyle): numbe
 
 /**
  * Deterministic, zero-API-key parser for OCR text extracted from winning bet slips.
- * Mirrors exact standalone market styles and never invents unrequested markets.
+ * - Reads explicit Total Odds summary lines FIRST before ever multiplying leg odds.
+ * - Deduplicates legs strictly (max 1 leg per normalized match fixture).
+ * - Mirrors exact standalone market styles and never invents unrequested markets.
  */
 export function parseSlipOcrText(
   rawText: string,
@@ -253,69 +316,60 @@ export function parseSlipOcrText(
     .map(normalizeOcrLine)
     .filter((l) => l.length > 0);
 
-  let explicitTotalOdds: number | null = null;
+  // Pass 1: Read explicit summary Total Odds and explicit leg count first
+  const explicitTotalOdds = extractExplicitTotalOdds(lines);
   let explicitLegCount: number | null = null;
-  let lastFixture: string | null = null;
-
-  const legs: RemixLegTemplate[] = [];
-  const allowedStyleSet = new Set<RemixMarketStyle>();
-  const originalMatchesSet = new Set<string>();
-  const standaloneLegOdds: number[] = [];
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-
-    // 1. Check explicit leg count (e.g., "5 Selections", "Multiple (4)")
+  for (const line of lines) {
     const countMatch = line.match(LEG_COUNT_RE);
     if (countMatch) {
-      const countVal = Number(countMatch[1] || countMatch[2]);
+      const countVal = Number(countMatch[1] || countMatch[2] || countMatch[3]);
       if (Number.isInteger(countVal) && countVal >= 1 && countVal <= 60) {
         explicitLegCount = countVal;
       }
     }
+  }
 
-    // 2. Check explicit total odds (on same line or next line)
-    if (TOTAL_ODDS_LABEL_RE.test(line)) {
-      const sameLineOdds = extractDecimalOddsCandidates(line, { allowLarge: true });
-      if (sameLineOdds.length > 0) {
-        explicitTotalOdds = sameLineOdds[sameLineOdds.length - 1];
-        continue;
-      }
-      const nextLine = lines[i + 1];
-      if (nextLine && !TOTAL_ODDS_LABEL_RE.test(nextLine)) {
-        const nextLineOdds = extractDecimalOddsCandidates(nextLine, { allowLarge: true });
-        if (nextLineOdds.length > 0) {
-          explicitTotalOdds = nextLineOdds[0];
-          i += 1;
-          continue;
-        }
-      }
-      continue;
-    }
+  // Pass 2: Extract unique match legs (strictly 1 leg per normalized fixture)
+  let currentFixture: string | null = null;
+  const legs: RemixLegTemplate[] = [];
+  const legIndexByFixtureKey = new Map<string, number>();
+  const allowedStyleSet = new Set<RemixMarketStyle>();
+  const originalMatchesByKey = new Map<string, string>();
+  const orphanLegOdds: number[] = [];
 
-    // Skip currency / stake / payout summary lines so amounts aren't mistaken for odds
-    if (MONEY_OR_SUMMARY_RE.test(line)) {
-      continue;
-    }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
 
-    // 3. Track fixture headers ("Arsenal vs Chelsea")
+    // Skip summary/money/total-odds lines during per-leg extraction
+    if (MONEY_OR_SUMMARY_RE.test(line)) continue;
+    if (HIGH_PRIORITY_TOTAL_ODDS_RE.test(line)) continue;
+    if (BARE_ODDS_LABEL_RE.test(line) && !detectMarketStylesInLine(line, sport).length) continue;
+
+    // Detect fixture header ("Brentford vs Newcastle")
     const detectedFixture = extractFixtureFromLine(line);
     if (detectedFixture) {
-      lastFixture = detectedFixture;
-      originalMatchesSet.add(detectedFixture);
+      const key = normalizeFixtureKey(detectedFixture);
+      currentFixture = detectedFixture;
+      if (!originalMatchesByKey.has(key)) {
+        originalMatchesByKey.set(key, detectedFixture);
+      }
     }
 
-    // 4. Detect exact market style(s) on this line
     const lineStyles = detectMarketStylesInLine(line, sport);
     const lineOdds = extractDecimalOddsCandidates(line, { allowLarge: false });
 
     if (lineStyles.length > 0) {
-      // If odds appear on the next short line (common on stacked mobile slips), attach it
       let matchedOdds = lineOdds.length > 0 ? lineOdds[lineOdds.length - 1] : null;
-      if (matchedOdds === null && lines[i + 1] && !MONEY_OR_SUMMARY_RE.test(lines[i + 1]) && !TOTAL_ODDS_LABEL_RE.test(lines[i + 1])) {
-        const nextStyles = detectMarketStylesInLine(lines[i + 1], sport);
-        const nextOdds = extractDecimalOddsCandidates(lines[i + 1], { allowLarge: false });
-        if (nextStyles.length === 0 && nextOdds.length === 1 && lines[i + 1].length <= 14) {
+      if (
+        matchedOdds === null &&
+        lines[i + 1] &&
+        !MONEY_OR_SUMMARY_RE.test(lines[i + 1]) &&
+        !HIGH_PRIORITY_TOTAL_ODDS_RE.test(lines[i + 1])
+      ) {
+        const nextLine = lines[i + 1];
+        const nextStyles = detectMarketStylesInLine(nextLine, sport);
+        const nextOdds = extractDecimalOddsCandidates(nextLine, { allowLarge: false });
+        if (nextStyles.length === 0 && nextOdds.length === 1 && nextLine.length <= 16) {
           matchedOdds = nextOdds[0];
           i += 1;
         }
@@ -323,52 +377,101 @@ export function parseSlipOcrText(
 
       const style = lineStyles[0];
       allowedStyleSet.add(style);
-      if (matchedOdds !== null) standaloneLegOdds.push(matchedOdds);
-      legs.push({
+
+      // Deduplicate strictly by normalized fixture key (never add the same match twice)
+      const fixtureForLeg = detectedFixture || currentFixture;
+      const fixtureKey = fixtureForLeg ? normalizeFixtureKey(fixtureForLeg) : '';
+
+      if (fixtureKey && legIndexByFixtureKey.has(fixtureKey)) {
+        const existingIdx = legIndexByFixtureKey.get(fixtureKey)!;
+        const existing = legs[existingIdx];
+        if (existing.decimalOdds === null && matchedOdds !== null) {
+          existing.decimalOdds = matchedOdds;
+        }
+        // Keep the existing leg — do not inflate leg count with duplicate headers/rows
+        if (detectedFixture) {
+          currentFixture = detectedFixture;
+        }
+        continue;
+      }
+
+      const newLeg: RemixLegTemplate = {
         index: legs.length,
         marketStyle: style,
         marketLabel: formatRemixMarketStyleLabel(style),
         rawText: line.slice(0, 80),
         decimalOdds: matchedOdds,
         line: extractLineNumberForStyle(line, style),
-        ...(lastFixture ? { originalMatch: lastFixture } : {}),
-      });
-      // Reset fixture after consuming it for this leg unless another line has no fixture
+        ...(fixtureForLeg ? { originalMatch: fixtureForLeg } : {}),
+      };
+      const newIdx = legs.length;
+      legs.push(newLeg);
+      if (fixtureKey) {
+        legIndexByFixtureKey.set(fixtureKey, newIdx);
+      }
+      // If fixture and market appeared on the same line, reset currentFixture for the next leg
       if (detectedFixture) {
-        lastFixture = null;
+        currentFixture = null;
       }
       continue;
     }
 
-    // Track standalone leg odds lines that weren't matched to a market label
-    if (!detectedFixture && lineOdds.length === 1 && line.replace(/\d+\.\d{2}/g, '').trim().length <= 4) {
-      standaloneLegOdds.push(lineOdds[0]);
-      if (legs.length > 0 && legs[legs.length - 1].decimalOdds === null) {
-        legs[legs.length - 1].decimalOdds = lineOdds[0];
+    // Attach bare odds line (e.g., "@1.18" or "1.43x") to the latest leg missing odds
+    if (!detectedFixture && lineOdds.length === 1 && line.replace(/@?\d+\.\d{2}x?/gi, '').trim().length <= 4) {
+      const targetLeg =
+        currentFixture && legIndexByFixtureKey.has(normalizeFixtureKey(currentFixture))
+          ? legs[legIndexByFixtureKey.get(normalizeFixtureKey(currentFixture))!]
+          : legs.length > 0 && legs[legs.length - 1].decimalOdds === null
+            ? legs[legs.length - 1]
+            : null;
+      if (targetLeg && targetLeg.decimalOdds === null) {
+        targetLeg.decimalOdds = lineOdds[0];
+      } else if (!targetLeg) {
+        orphanLegOdds.push(lineOdds[0]);
       }
     }
   }
 
-  let totalOdds: number | null = explicitTotalOdds;
-  let totalOddsEstimated = false;
-  if (!totalOdds && standaloneLegOdds.length >= 1) {
-    const product = standaloneLegOdds.reduce((acc, o) => acc * o, 1);
-    if (Number.isFinite(product) && product >= 1.05 && product <= 50000) {
-      totalOdds = Math.min(5000, Math.round(product * 100) / 100);
-      totalOddsEstimated = true;
-    }
-  } else if (totalOdds !== null) {
-    totalOdds = Math.min(5000, Math.round(totalOdds * 100) / 100);
+  // Re-index deduplicated legs cleanly
+  for (let i = 0; i < legs.length; i++) {
+    legs[i].index = i;
   }
 
   const detectedMarkets = Array.from(allowedStyleSet).map((s) => formatRemixMarketStyleLabel(s));
   const legCount = explicitLegCount || (legs.length > 0 ? legs.length : null);
+
+  // Only multiply individual leg odds as a fallback when NO explicit Total Odds line was found
+  let totalOdds: number | null = explicitTotalOdds;
+  let totalOddsEstimated = false;
+  let oddsWarning = '';
+
+  const legOddsValues = legs
+    .map((l) => l.decimalOdds)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 1.01 && v <= 100);
+  const fallbackOddsList = legOddsValues.length > 0 ? legOddsValues : orphanLegOdds;
+
+  if (totalOdds !== null) {
+    totalOdds = Math.min(5000, Math.round(totalOdds * 100) / 100);
+  } else if (fallbackOddsList.length > 0) {
+    const denominator = legCount ?? fallbackOddsList.length;
+    const minRequired = Math.ceil(denominator / 2);
+    if (fallbackOddsList.length >= minRequired) {
+      const product = fallbackOddsList.reduce((acc, o) => acc * o, 1);
+      if (Number.isFinite(product) && product >= 1.05 && product <= 50000) {
+        totalOdds = Math.min(5000, Math.round(product * 100) / 100);
+        totalOddsEstimated = true;
+      }
+    } else {
+      oddsWarning = `Only ${fallbackOddsList.length} of ${denominator} legs had readable odds — please confirm Target Total Odds manually below.`;
+    }
+  }
+
   const remixPattern: RemixPattern | null =
     allowedStyleSet.size > 0
       ? {
           legs,
           allowedMarketStyles: Array.from(allowedStyleSet),
-          originalMatches: Array.from(originalMatchesSet),
+          originalMatches: Array.from(originalMatchesByKey.values()),
           targetLegCount: legCount,
         }
       : null;
@@ -376,11 +479,13 @@ export function parseSlipOcrText(
   const readable = totalOdds !== null || detectedMarkets.length > 0;
   let note = '';
   if (totalOdds !== null && detectedMarkets.length > 0) {
-    note = `${totalOddsEstimated ? 'Estimated' : 'Scanned'} ${totalOdds.toFixed(2)}x locally across exact markets: ${detectedMarkets.join(', ')}. Review or tweak below before generating.`;
+    note = `${totalOddsEstimated ? 'Estimated' : 'Scanned'} ${totalOdds.toFixed(2)}x${legCount ? ` (${legCount} legs)` : ''} locally across exact markets: ${detectedMarkets.join(', ')}. Review or tweak below before generating.`;
   } else if (totalOdds !== null) {
-    note = `${totalOddsEstimated ? 'Estimated' : 'Scanned'} ${totalOdds.toFixed(2)}x total odds locally. Add exact locked markets below if needed.`;
+    note = `${totalOddsEstimated ? 'Estimated' : 'Scanned'} ${totalOdds.toFixed(2)}x${legCount ? ` (${legCount} legs)` : ''} total odds locally. Add exact locked markets below if needed.`;
   } else if (detectedMarkets.length > 0) {
-    note = `Detected exact markets locally (${detectedMarkets.join(', ')}), but Total Odds looked blurry — enter Target Total Odds manually below.`;
+    note =
+      oddsWarning ||
+      `Detected exact markets locally (${detectedMarkets.join(', ')}), but Total Odds looked blurry — enter Target Total Odds manually below.`;
   } else {
     note = 'No clear odds or market names found in this screenshot. Enter Target Total Odds and lock exact markets manually below.';
   }
