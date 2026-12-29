@@ -3,6 +3,15 @@ import {
   formatMultiScheduleScopeLabel,
   parseScheduleDates,
 } from './src/utils/scheduleDates.ts';
+import {
+  appendRemixPatternExplanation,
+  classifySelectionMarketStyle,
+  formatRemixMarketStyleLabel,
+  getRemixConfidenceFloor,
+  isSameFixtureAsOriginal,
+  type RemixMarketStyle,
+  type RemixPattern,
+} from './src/utils/remixPattern.ts';
 
 export type MatchStatus = 'LIVE' | 'UPCOMING' | 'FINISHED' | 'POSTPONED' | 'CANCELLED' | 'SUSPENDED';
 
@@ -3175,7 +3184,7 @@ export function expandMatchTicketMarkets(
 }
 
 export interface GameTicketRequest {
-  ticketMode?: 'combined' | 'per-leg' | 'auto-surest';
+  ticketMode?: 'combined' | 'per-leg' | 'auto-surest' | 'remix';
   targetOdds: number;
   minSuccessRate: number;
   targetSuccessRate?: number;
@@ -3186,6 +3195,7 @@ export interface GameTicketRequest {
   variationSeed?: number;
   excludedMatchIds?: string[];
   excludedSelectionIds?: string[];
+  remixPattern?: RemixPattern | null;
 }
 
 export interface GameTicketLeg {
@@ -3213,11 +3223,13 @@ export interface GameTicketLeg {
   provider: string;
   isLiveOdds: boolean;
   whyProbability?: string;
+  mirroredMarketStyle?: RemixMarketStyle;
+  mirroredMarketLabel?: string;
 }
 
 export interface GameTicketResult {
   ticketId: string;
-  ticketMode: 'combined' | 'per-leg' | 'auto-surest';
+  ticketMode: 'combined' | 'per-leg' | 'auto-surest' | 'remix';
   modeLabel: string;
   generatedAt: string;
   targetOdds: number;
@@ -3239,6 +3251,9 @@ export interface GameTicketResult {
   qualifyingMatchesCount: number;
   note: string | null;
   legs: GameTicketLeg[];
+  mirroredMarketStyles?: string[];
+  remixShortfall?: boolean;
+  remixRequestedLegs?: number | null;
 }
 
 export function buildGameTicket(
@@ -3246,21 +3261,27 @@ export function buildGameTicket(
   lagosToday: string,
   req: GameTicketRequest
 ): GameTicketResult {
-  const ticketMode: 'combined' | 'per-leg' | 'auto-surest' =
+  const ticketMode: 'combined' | 'per-leg' | 'auto-surest' | 'remix' =
     req.ticketMode === 'per-leg'
       ? 'per-leg'
       : req.ticketMode === 'auto-surest'
         ? 'auto-surest'
-        : 'combined';
+        : req.ticketMode === 'remix'
+          ? 'remix'
+          : 'combined';
+  const isRemix = ticketMode === 'remix';
   const isAutoSurest = ticketMode === 'auto-surest';
+  const isMaxSuccessMode = isAutoSurest || isRemix;
   const modeLabel =
     ticketMode === 'per-leg'
       ? 'Each-Leg Success'
-      : isAutoSurest
-        ? 'Target Odds Only (Auto-Surest)'
-        : 'Estimated Ticket Success';
+      : isRemix
+        ? 'Remix (Max Success Rate)'
+        : isAutoSurest
+          ? 'Target Odds Only (Auto-Surest)'
+          : 'Estimated Ticket Success';
   const targetOdds = clamp(Number(req.targetOdds) || 2.0, 1.1, 5000);
-  const targetSuccessRate = isAutoSurest
+  const targetSuccessRate = isMaxSuccessMode
     ? 0
     : clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
   const minSuccessRate = targetSuccessRate;
@@ -3272,16 +3293,287 @@ export function buildGameTicket(
   const excludedMatches = new Set(req.excludedMatchIds || []);
   const excludedSelections = new Set(req.excludedSelectionIds || []);
 
+  const remixPattern =
+    isRemix && req.remixPattern && req.remixPattern.allowedMarketStyles?.length > 0
+      ? req.remixPattern
+      : null;
+  const remixAllowedStyles = remixPattern
+    ? new Set<RemixMarketStyle>(remixPattern.allowedMarketStyles)
+    : null;
+  const remixOriginalMatches = remixPattern?.originalMatches || [];
+  const mirroredMarketLabels = remixPattern
+    ? remixPattern.allowedMarketStyles.map((st) => formatRemixMarketStyleLabel(st))
+    : undefined;
+
   const seenPoolMatchIds = new Set<string>();
   const pool = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
     if (targetDateSet && !targetDateSet.has(match.date)) return false;
     if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
+    if (remixOriginalMatches.length > 0 && isSameFixtureAsOriginal(match, remixOriginalMatches)) return false;
     if (seenPoolMatchIds.has(match.id)) return false;
     seenPoolMatchIds.add(match.id);
     return true;
   });
+
+  // Strict per-slot Remix Pattern Mirroring: lock strictly to exact markets from the winning slip,
+  // exclude original games, enforce high-confidence floor (>= 68-70%, zero 50-60% fillers),
+  // and keep every leg's Why This Probability summary including key-player absences & pattern match.
+  if (isRemix && remixPattern && remixAllowedStyles) {
+    const deriveExtraLine = (
+      match: NormalizedMatch,
+      selections: OddsSelection[],
+      neededStyle: RemixMarketStyle
+    ): OddsSelection | null => {
+      if (neededStyle !== 'OVER_3_5' && neededStyle !== 'UNDER_2_5') return null;
+      const baseOver25 = selections.find((s) => s.market === 'OVER_UNDER' && s.selectionKey === 'OVER_2.5');
+      const baseUnder35 = selections.find((s) => s.market === 'OVER_UNDER' && s.selectionKey === 'UNDER_3.5');
+      const source = neededStyle === 'OVER_3_5' ? baseOver25 : baseUnder35;
+      if (!source) return null;
+
+      // Invert approximate Poisson total lambda from source Over 2.5 or Under 3.5 probability
+      const targetP = clamp(source.estimatedProb / 100, 0.05, 0.95);
+      const minGoals = neededStyle === 'OVER_3_5' ? 3 : 4;
+      const wantOver = neededStyle === 'OVER_3_5';
+      let lo = 0.35;
+      let hi = 6.5;
+      for (let i = 0; i < 16; i++) {
+        const mid = (lo + hi) / 2;
+        let pOver = 0;
+        for (let g = minGoals; g <= 12; g++) pOver += poissonPmf(g, mid);
+        const testP = wantOver ? pOver : 1 - pOver;
+        if (testP < targetP) {
+          if (wantOver) lo = mid;
+          else hi = mid;
+        } else {
+          if (wantOver) hi = mid;
+          else lo = mid;
+        }
+      }
+      const lam = (lo + hi) / 2;
+      let prob = 0;
+      if (neededStyle === 'OVER_3_5') {
+        for (let g = 4; g <= 12; g++) prob += poissonPmf(g, lam);
+      } else {
+        for (let g = 0; g <= 2; g++) prob += poissonPmf(g, lam);
+      }
+      const pct = clamp(round1(prob * 100), 2, 98.5);
+      const dec = clamp(round2(1 / ((pct / 100) * 1.045)), 1.05, 8);
+      return {
+        id: `${match.id}:OU:${neededStyle}`,
+        matchId: match.id,
+        market: 'OVER_UNDER',
+        marketLabel: 'Over/Under',
+        selectionKey: neededStyle === 'OVER_3_5' ? 'OVER_3.5' : 'UNDER_2.5',
+        selectionLabel: neededStyle === 'OVER_3_5' ? 'Over 3.5 Goals' : 'Under 2.5 Goals',
+        shortPick: neededStyle === 'OVER_3_5' ? 'Over 3.5' : 'Under 2.5',
+        line: neededStyle === 'OVER_3_5' ? 3.5 : 2.5,
+        americanOdds: formatAmericanOdds(dec),
+        decimalOdds: dec,
+        impliedProb: pct,
+        modelProb: pct,
+        estimatedProb: pct,
+        provider: source.provider,
+        isLiveOdds: source.isLiveOdds,
+        whyProbability:
+          neededStyle === 'OVER_3_5'
+            ? `Needs: At least 4 total goals scored in the match.\nWhy ${pct}%: Team scoring trends put 4+ goals around ${pct}%.\nMain risk: A quieter game ending with 3 or fewer goals.`
+            : `Needs: 2 or fewer total goals scored in the match.\nWhy ${pct}%: Projected scoring keeps this game tight around ${pct}%.\nMain risk: An open game producing 3 or more goals.`,
+      };
+    };
+
+    const getMatchSelectionsForStyle = (
+      match: NormalizedMatch,
+      selections: OddsSelection[],
+      style: RemixMarketStyle
+    ): OddsSelection[] => {
+      const floor = getRemixConfidenceFloor(style);
+      const matches: OddsSelection[] = [];
+      for (const s of selections) {
+        if (excludedSelections.has(s.id)) continue;
+        if (isCombinedOutcomeSelection(s, match)) continue;
+        if (s.decimalOdds < 1.04) continue;
+        if (classifySelectionMarketStyle(s, 'football') !== style) continue;
+        if (s.estimatedProb < floor) continue;
+        matches.push(s);
+      }
+      if (matches.length === 0 && (style === 'OVER_3_5' || style === 'UNDER_2_5')) {
+        const extra = deriveExtraLine(match, selections, style);
+        if (extra && extra.estimatedProb >= floor && !excludedSelections.has(extra.id)) {
+          matches.push(extra);
+        }
+      }
+      return matches;
+    };
+
+    // Determine exact leg slots to mirror (preserving winning slip market order and counts)
+    const templateSlots =
+      remixPattern.legs.length > 0
+        ? remixPattern.legs
+        : remixPattern.allowedMarketStyles.map((st, idx) => ({
+            index: idx,
+            marketStyle: st,
+            marketLabel: formatRemixMarketStyleLabel(st),
+            rawText: formatRemixMarketStyleLabel(st),
+            decimalOdds: null,
+            line: null,
+          }));
+    const requestedLegs = remixPattern.targetLegCount || templateSlots.length;
+    const slots =
+      templateSlots.length >= requestedLegs
+        ? templateSlots.slice(0, requestedLegs)
+        : [
+            ...templateSlots,
+            ...Array.from({ length: Math.min(20, requestedLegs) - templateSlots.length }, (_, i) => {
+              const ref = templateSlots[i % templateSlots.length];
+              return { ...ref, index: templateSlots.length + i };
+            }),
+          ];
+
+    const usedMatchIds = new Set<string>();
+    const chosenLegs: GameTicketLeg[] = [];
+    let qualifyingPoolMatchCount = 0;
+    const qualMatchIds = new Set<string>();
+    for (const { match, selections } of pool) {
+      for (const st of remixAllowedStyles) {
+        if (getMatchSelectionsForStyle(match, selections, st).length > 0) {
+          qualMatchIds.add(match.id);
+          break;
+        }
+      }
+    }
+    qualifyingPoolMatchCount = qualMatchIds.size;
+
+    const slotDeadlineMs = Date.now() + 2000;
+    for (const slot of slots) {
+      if (Date.now() > slotDeadlineMs) break;
+      const slotCandidates: { match: NormalizedMatch; sel: OddsSelection; score: number }[] = [];
+
+      for (const { match, selections } of pool) {
+        if (usedMatchIds.has(match.id)) continue;
+        const stylePicks = getMatchSelectionsForStyle(match, selections, slot.marketStyle);
+        for (const sel of stylePicks) {
+          const oddsDiff =
+            slot.decimalOdds !== null
+              ? Math.abs(Math.log(sel.decimalOdds) - Math.log(Math.max(1.04, slot.decimalOdds)))
+              : 0;
+          // Prioritize highest probability first, then closest odds profile to the original slip leg
+          const score = -sel.estimatedProb * 1.0 + oddsDiff * 4.5;
+          slotCandidates.push({ match, sel, score });
+        }
+      }
+
+      if (slotCandidates.length === 0) continue;
+      slotCandidates.sort((a, b) => a.score - b.score || b.sel.estimatedProb - a.sel.estimatedProb);
+      const offset =
+        variationSeed > 0 && slotCandidates.length > 1
+          ? variationSeed % Math.min(4, slotCandidates.length)
+          : 0;
+      const picked = slotCandidates[offset] || slotCandidates[0];
+      usedMatchIds.add(picked.match.id);
+      chosenLegs.push({
+        selectionId: picked.sel.id,
+        matchId: picked.match.id,
+        competitionId: picked.match.competitionId,
+        competition: picked.match.competition,
+        date: picked.match.date,
+        kickoff: picked.match.kickoff,
+        timezone: picked.match.timezone,
+        homeTeam: picked.match.homeTeam,
+        awayTeam: picked.match.awayTeam,
+        homeLogo: picked.match.homeLogo,
+        awayLogo: picked.match.awayLogo,
+        status: picked.match.status,
+        minute: picked.match.minute,
+        homeScore: picked.match.homeScore,
+        awayScore: picked.match.awayScore,
+        market: picked.sel.market,
+        marketLabel: picked.sel.marketLabel,
+        predictionLabel: picked.sel.selectionLabel,
+        shortPick: picked.sel.shortPick,
+        decimalOdds: picked.sel.decimalOdds,
+        probabilityPct: picked.sel.estimatedProb,
+        provider: picked.sel.provider,
+        isLiveOdds: picked.sel.isLiveOdds,
+        mirroredMarketStyle: slot.marketStyle,
+        mirroredMarketLabel: formatRemixMarketStyleLabel(slot.marketStyle),
+        whyProbability: appendRemixPatternExplanation(
+          picked.sel.whyProbability,
+          slot.marketStyle,
+          slot.decimalOdds,
+          picked.sel.decimalOdds,
+          picked.sel.estimatedProb
+        ),
+      });
+    }
+
+    const rawOdds = chosenLegs.reduce((acc, l) => acc * l.decimalOdds, 1);
+    const actualCombinedOdds = chosenLegs.length > 0 ? round2(rawOdds) : 1;
+    const probProduct = chosenLegs.reduce((acc, l) => acc * (l.probabilityPct / 100), 1);
+    const estimatedTicketSuccessPct = chosenLegs.length > 0 ? round1(probProduct * 100) : 0;
+    const averageLegSuccessPct =
+      chosenLegs.length > 0
+        ? round1(chosenLegs.reduce((acc, l) => acc + l.probabilityPct, 0) / chosenLegs.length)
+        : 0;
+    const minLegSuccessPct =
+      chosenLegs.length > 0 ? round1(Math.min(...chosenLegs.map((l) => l.probabilityPct))) : 0;
+    const remixShortfall = chosenLegs.length < slots.length;
+    const targetAchieved =
+      chosenLegs.length > 0 && Math.abs(actualCombinedOdds - targetOdds) / targetOdds <= 0.25;
+    const marketsSummary = (mirroredMarketLabels || []).join(', ');
+
+    const allScopePoolCount = matchesWithExpandedOdds.filter(({ match }) => {
+      if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
+      if (!matchesCompetitionFilter(match, compFilter)) return false;
+      if (excludedMatches.has(match.id)) return false;
+      return true;
+    }).length;
+    const unfilteredCompPoolCount = matchesWithExpandedOdds.filter(({ match }) => {
+      if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
+      if (targetDateSet && !targetDateSet.has(match.date)) return false;
+      if (excludedMatches.has(match.id)) return false;
+      return true;
+    }).length;
+
+    let note: string | null = null;
+    if (chosenLegs.length === 0) {
+      note = `No high-confidence games (68%+) matched your winning slip's exact markets (${marketsSummary})${getScopeForPhrase(scheduleScope)}. Weak 50%–60% filler picks were skipped — widen your selected dates or competitions to mirror this slip.`;
+    } else if (remixShortfall) {
+      note = `Found ${chosenLegs.length} of ${slots.length} high-confidence games matching your slip's exact markets (${marketsSummary})${getScopeForPhrase(scheduleScope)}. Weak 50%–60% filler picks were skipped — widen your selected dates or competitions to mirror more legs.`;
+    } else {
+      note = `Strictly mirrored ${chosenLegs.length} legs using only your slip's exact markets (${marketsSummary}) across different upcoming games.`;
+    }
+
+    return {
+      ticketId: `TKT-${Date.now().toString(36).toUpperCase().slice(-6)}`,
+      ticketMode,
+      modeLabel: `Remix (${marketsSummary})`.slice(0, 64),
+      generatedAt: new Date().toISOString(),
+      targetOdds: round2(targetOdds),
+      actualCombinedOdds,
+      estimatedTicketSuccessPct,
+      averageLegSuccessPct,
+      minLegSuccessPct,
+      minSuccessRate: 0,
+      targetSuccessRate: 0,
+      scheduleScope,
+      legCount: chosenLegs.length,
+      targetAchieved,
+      successRateAchieved: chosenLegs.length > 0,
+      suggestedLowerRate: null,
+      canSwitchToAllGames: scheduleScope !== 'all' && allScopePoolCount > pool.length,
+      canLoosenCompetition: compFilter !== null && unfilteredCompPoolCount > pool.length,
+      canLowerTargetOdds: false,
+      availableMatchesCount: pool.length,
+      qualifyingMatchesCount: qualifyingPoolMatchCount,
+      note,
+      legs: chosenLegs,
+      mirroredMarketStyles: mirroredMarketLabels,
+      remixShortfall,
+      remixRequestedLegs: slots.length,
+    };
+  }
 
   const allScopePoolCount = matchesWithExpandedOdds.filter(({ match }) => {
     if (match.status !== 'LIVE' && match.status !== 'UPCOMING') return false;
@@ -3300,7 +3592,7 @@ export function buildGameTicket(
   const canSwitchToAllGames = scheduleScope !== 'all' && allScopePoolCount > pool.length;
   const canLoosenCompetition = compFilter !== null && unfilteredCompPoolCount > pool.length;
 
-  const favorSafeMarkets = isAutoSurest || targetSuccessRate >= 70;
+  const favorSafeMarkets = isMaxSuccessMode || targetSuccessRate >= 70;
   const safeMarketRank = (m: OddsMarketCategory): number => {
     if (m === 'DOUBLE_CHANCE') return 0;
     if (m === 'EARLY_PAYOUT') return 1;
@@ -3331,17 +3623,17 @@ export function buildGameTicket(
     }
 
     // In auto-surest mode, consider all valid standalone selections ranked from highest probability downward.
-    // In other modes, strictly enforce s.estimatedProb >= targetSuccessRate.
+    // In Remix mode (even without a scanned leg template), block weak 50%-60% filler picks.
     const filtered = standaloneSelections.filter(
       (s) =>
         !excludedSelections.has(s.id) &&
         s.decimalOdds >= 1.03 &&
-        (isAutoSurest ? true : s.estimatedProb >= targetSuccessRate)
+        (isRemix ? s.estimatedProb >= 68 : isMaxSuccessMode ? true : s.estimatedProb >= targetSuccessRate)
     );
 
     if (filtered.length === 0) continue;
 
-    if (isAutoSurest) {
+    if (isMaxSuccessMode) {
       filtered.sort((a, b) => {
         const probDiff = b.estimatedProb - a.estimatedProb;
         if (Math.abs(probDiff) > 0.4) return probDiff;
@@ -3416,7 +3708,7 @@ export function buildGameTicket(
       ? targetOdds >= 12
         ? 18
         : 14
-      : isAutoSurest
+      : isMaxSuccessMode
         ? targetOdds >= 12
           ? 18
           : 14
@@ -3425,7 +3717,7 @@ export function buildGameTicket(
           : 6;
 
   if (candidates.length === 0) {
-    const fallbackRate = isAutoSurest
+    const fallbackRate = isMaxSuccessMode
       ? null
       : maxAvailableLegProbInPool >= 40
         ? Math.max(40, Math.min(targetSuccessRate - 10, Math.floor(maxAvailableLegProbInPool / 5) * 5))
@@ -3446,7 +3738,7 @@ export function buildGameTicket(
       legCount: 0,
       targetAchieved: false,
       successRateAchieved: false,
-      suggestedLowerRate: !isAutoSurest && pool.length > 0 && fallbackRate !== null && fallbackRate < targetSuccessRate ? fallbackRate : null,
+      suggestedLowerRate: !isMaxSuccessMode && pool.length > 0 && fallbackRate !== null && fallbackRate < targetSuccessRate ? fallbackRate : null,
       canSwitchToAllGames,
       canLoosenCompetition,
       canLowerTargetOdds: false,
@@ -3455,7 +3747,7 @@ export function buildGameTicket(
       note:
         pool.length === 0
           ? `No ${getScopeNotePhrase(scheduleScope)}fixtures currently have live odds available${compFilter ? (compFilter.length === 1 ? ' in this competition' : ' in the selected competitions') : ''}.`
-          : isAutoSurest
+          : isMaxSuccessMode
             ? `No qualifying selections matched your current filters${getScopeForPhrase(scheduleScope)}. Switch to Upcoming Games or widen your competitions.`
             : `No fixtures matched your ${targetSuccessRate}%+ ${modeLabel} filter${getScopeForPhrase(scheduleScope)}. Lower the target rate to ${fallbackRate}% or widen your game filter below.`,
       legs: [],
@@ -3478,7 +3770,7 @@ export function buildGameTicket(
     const avgProb = legs.length > 0 ? probSum / legs.length : 0;
     const combinedPct = probProduct * 100;
 
-    if (isAutoSurest) {
+    if (isMaxSuccessMode) {
       // Maximize overall combined probability while reaching/staying closest to target odds
       const targetReachedPenalty = logOdds < targetLog - 0.16 ? (targetLog - logOdds) * 1.15 : 0;
       const overshootPenalty = logOdds > targetLog + 0.18 ? (logOdds - targetLog) * 0.95 : 0;
@@ -3489,9 +3781,11 @@ export function buildGameTicket(
       }
       let repeatPenalty = 0;
       for (const count of marketCounts.values()) {
-        if (count > 1) repeatPenalty += (count - 1) * 0.015;
+        if (count > 1) repeatPenalty += (count - 1) * (isRemix ? 0.01 : 0.015);
       }
-      return err * 0.85 + targetReachedPenalty + overshootPenalty + repeatPenalty - probProduct * 1.45 - avgProb * 0.006;
+      const probProductBonus = isRemix ? 1.85 : 1.45;
+      const avgProbBonus = isRemix ? 0.008 : 0.006;
+      return err * 0.85 + targetReachedPenalty + overshootPenalty + repeatPenalty - probProduct * probProductBonus - avgProb * avgProbBonus;
     }
 
     const multiLegBonus = favorSafeMarkets && targetOdds >= 1.6 && legs.length === 1 ? 0.35 : 0;
@@ -3539,8 +3833,8 @@ export function buildGameTicket(
   ];
   let best: BeamState | null = null;
 
-  // For auto-surest mode, seed best with a fast greedy pick from highest probability downward
-  if (isAutoSurest && candidates.length > 0) {
+  // For auto-surest/remix mode, seed best with a fast greedy pick from highest probability downward
+  if (isMaxSuccessMode && candidates.length > 0) {
     const greedyLegs: { match: NormalizedMatch; sel: OddsSelection }[] = [];
     let gOdds = 1;
     let gLog = 0;
@@ -3713,7 +4007,7 @@ export function buildGameTicket(
   const minLegSuccessPct =
     best.legs.length > 0 ? round1(Math.min(...best.legs.map((l) => l.sel.estimatedProb))) : 0;
   const targetAchieved = Math.abs(actualCombinedOdds - targetOdds) / targetOdds <= 0.18;
-  const successRateAchieved = isAutoSurest
+  const successRateAchieved = isMaxSuccessMode
     ? true
     : ticketMode === 'per-leg'
       ? minLegSuccessPct >= targetSuccessRate - 0.1
@@ -3721,7 +4015,7 @@ export function buildGameTicket(
         Math.abs(estimatedTicketSuccessPct - targetSuccessRate) <= 12;
 
   let suggestedLowerRate: number | null = null;
-  if (!isAutoSurest) {
+  if (!isMaxSuccessMode) {
     if (!successRateAchieved) {
       const aligned = Math.max(40, Math.floor(estimatedTicketSuccessPct / 5) * 5);
       suggestedLowerRate = aligned < targetSuccessRate ? aligned : Math.max(40, targetSuccessRate - 15);
@@ -3730,14 +4024,15 @@ export function buildGameTicket(
     }
   }
 
-  const canLowerTargetOdds = !isAutoSurest && !successRateAchieved && targetSuccessRate >= 70 && targetOdds > 1.8;
+  const canLowerTargetOdds = !isMaxSuccessMode && !successRateAchieved && targetSuccessRate >= 70 && targetOdds > 1.8;
 
   let note: string | null = null;
-  if (isAutoSurest && !targetAchieved) {
+  if (isMaxSuccessMode && !targetAchieved) {
+    const labelVerb = isRemix ? 'Rebuilt the highest-probability slip' : 'Picked the surest available outcomes';
     if (actualCombinedOdds < targetOdds) {
-      note = `Picked the surest available outcomes${getScopeForPhrase(scheduleScope)}, reaching ${actualCombinedOdds.toFixed(2)}x odds (${estimatedTicketSuccessPct}% est. combined). Switch to Upcoming Games or lower target odds to match closely.`;
+      note = `${labelVerb}${getScopeForPhrase(scheduleScope)}, reaching ${actualCombinedOdds.toFixed(2)}x odds (${estimatedTicketSuccessPct}% est. combined). Widen selected dates or lower target odds to match closely.`;
     } else {
-      note = `Closest surest ticket to ${targetOdds.toFixed(2)}x is ${actualCombinedOdds.toFixed(2)}x across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;
+      note = `Closest ${isRemix ? 'max-success remix' : 'surest ticket'} to ${targetOdds.toFixed(2)}x is ${actualCombinedOdds.toFixed(2)}x across ${best.legs.length} ${best.legs.length === 1 ? 'leg' : 'legs'}.`;
     }
   } else if (!successRateAchieved && !targetAchieved) {
     note = `Qualifying picks reached ${actualCombinedOdds.toFixed(2)}x odds (${estimatedTicketSuccessPct}% est. combined success vs ${targetSuccessRate}% target). Lower the target rate or adjust target odds/scope below.`;

@@ -1229,4 +1229,126 @@ describe('correct score fuzzy search & prediction engine', () => {
       `Expected Key absence line in whyThisScore, got: ${JSON.stringify(adjPred.whyThisScore)}`
     );
   });
+
+  it('builds remix tickets strictly from selected dates using max-probability standalone single outcomes', () => {
+    const day1 = '2026-12-23';
+    const day2 = '2026-12-24';
+    const day3 = '2026-12-26';
+
+    const makeRemixItem = (id: string, date: string, compId: string, dcProb: number, dcOdds: number) => ({
+      match: makeMatch(id, date, compId),
+      selections: [
+        {
+          id: `${id}:COMBO:1_O15`,
+          matchId: id,
+          market: 'COMBO' as const,
+          marketLabel: '1X2 & Over/Under 1.5',
+          selectionKey: '1_O15',
+          selectionLabel: `Home ${id} Win & Over 1.5 Goals`,
+          shortPick: '1 & O1.5',
+          line: 1.5,
+          americanOdds: '-180',
+          decimalOdds: 1.55,
+          impliedProb: 90,
+          modelProb: 98,
+          estimatedProb: 98,
+          provider: 'Test',
+          isLiveOdds: false,
+        },
+        {
+          id: `${id}:DC:1X`,
+          matchId: id,
+          market: 'DOUBLE_CHANCE' as const,
+          marketLabel: 'Double Chance',
+          selectionKey: '1X',
+          selectionLabel: `Home ${id} or Draw`,
+          shortPick: '1X',
+          line: 0.5,
+          americanOdds: '-250',
+          decimalOdds: dcOdds,
+          impliedProb: 71,
+          modelProb: dcProb,
+          estimatedProb: dcProb,
+          provider: 'Test',
+          isLiveOdds: false,
+        },
+        {
+          id: `${id}:1X2:HOME`,
+          matchId: id,
+          market: '1X2' as const,
+          marketLabel: '1X2',
+          selectionKey: 'HOME',
+          selectionLabel: `Home ${id} Win`,
+          shortPick: '1',
+          line: null,
+          americanOdds: '+120',
+          decimalOdds: 2.2,
+          impliedProb: 45,
+          modelProb: 49,
+          estimatedProb: 49,
+          provider: 'Test',
+          isLiveOdds: false,
+        },
+      ],
+    });
+
+    const pool = [
+      makeRemixItem('rx-1', day1, 'eng.1', 90, 1.42),
+      makeRemixItem('rx-2', day2, 'esp.1', 87, 1.45),
+      makeRemixItem('rx-3', day3, 'ita.1', 95, 1.5), // Excluded by selected dates
+    ];
+
+    const ticket = buildGameTicket(pool, day1, {
+      ticketMode: 'remix',
+      targetOdds: 2.05,
+      minSuccessRate: 0,
+      targetSuccessRate: 0,
+      scheduleScope: 'all',
+      dates: [day1, day2],
+      competition: 'ALL',
+    });
+
+    assert.equal(ticket.ticketMode, 'remix');
+    assert.equal(ticket.modeLabel, 'Remix (Max Success Rate)');
+    assert.equal(ticket.targetSuccessRate, 0);
+    assert.equal(ticket.successRateAchieved, true);
+    assert.equal(ticket.availableMatchesCount, 2);
+    assert.ok(ticket.legs.length >= 2);
+    assert.ok(ticket.legs.every((l) => l.date === day1 || l.date === day2));
+    assert.equal(new Set(ticket.legs.map((l) => l.matchId)).size, ticket.legs.length);
+    assert.deepEqual(
+      ticket.legs.map((l) => l.selectionId).sort(),
+      ['rx-1:DC:1X', 'rx-2:DC:1X']
+    );
+    assert.ok(
+      ticket.legs.every(
+        (l) =>
+          !isCombinedOutcomeSelection(
+            {
+              id: l.selectionId,
+              market: l.market,
+              marketLabel: l.marketLabel,
+              selectionLabel: l.predictionLabel,
+              shortPick: l.shortPick,
+            },
+            { homeTeam: l.homeTeam, awayTeam: l.awayTeam }
+          )
+      )
+    );
+
+    // Empty-date remix returns clean zero-leg result without bogus target rate suggestions
+    const emptyRemix = buildGameTicket(pool, day1, {
+      ticketMode: 'remix',
+      targetOdds: 2.5,
+      minSuccessRate: 0,
+      targetSuccessRate: 0,
+      scheduleScope: 'all',
+      dates: ['2026-12-30'],
+      competition: 'ALL',
+    });
+    assert.equal(emptyRemix.ticketMode, 'remix');
+    assert.equal(emptyRemix.legs.length, 0);
+    assert.equal(emptyRemix.suggestedLowerRate, null);
+  });
 });
+

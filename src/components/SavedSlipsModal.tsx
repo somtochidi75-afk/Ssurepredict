@@ -208,7 +208,9 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
   };
 
   const handleCopySlip = (t: any) => {
-    const isAutoSurest = t.ticketMode === 'auto-surest' || t.modeLabel === 'Target Odds Only (Auto-Surest)';
+    const isRemix = t.ticketMode === 'remix' || t.modeLabel === 'Remix (Max Success Rate)';
+    const isAutoSurest =
+      isRemix || t.ticketMode === 'auto-surest' || t.modeLabel === 'Target Odds Only (Auto-Surest)';
     const isPerLeg =
       !isAutoSurest &&
       (t.ticketMode === 'per-leg' ||
@@ -217,11 +219,13 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
         t.modeLabel === 'Target Odds + Per-Leg Success');
     const modeLabel =
       t.modeLabel ||
-      (isAutoSurest
-        ? 'Target Odds Only (Auto-Surest)'
-        : isPerLeg
-          ? 'Each-Leg Success'
-          : 'Estimated Ticket Success');
+      (isRemix
+        ? 'Remix (Max Success Rate)'
+        : isAutoSurest
+          ? 'Target Odds Only (Auto-Surest)'
+          : isPerLeg
+            ? 'Each-Leg Success'
+            : 'Estimated Ticket Success');
     const targetRate = isAutoSurest ? undefined : (t.targetSuccessRate ?? t.minSuccessRate);
     const settlement = evaluateTicketOutcome(t.legs || [], matchSnapshots);
     const lines = [
@@ -400,7 +404,11 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
           ) : (
             tickets.map((t) => {
               const id = t.ticketId || t.id;
-              const isAutoSurest = t.ticketMode === 'auto-surest' || t.modeLabel === 'Target Odds Only (Auto-Surest)';
+              const isRemix = t.ticketMode === 'remix' || t.modeLabel === 'Remix (Max Success Rate)';
+              const isAutoSurest =
+                isRemix ||
+                t.ticketMode === 'auto-surest' ||
+                t.modeLabel === 'Target Odds Only (Auto-Surest)';
               const isPerLeg =
                 !isAutoSurest &&
                 (t.ticketMode === 'per-leg' ||
@@ -409,11 +417,13 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
                   t.modeLabel === 'Target Odds + Per-Leg Success');
               const modeLabel =
                 t.modeLabel ||
-                (isAutoSurest
-                  ? 'Target Odds Only (Auto-Surest)'
-                  : isPerLeg
-                    ? 'Each-Leg Success'
-                    : 'Estimated Ticket Success');
+                (isRemix
+                  ? 'Remix (Max Success Rate)'
+                  : isAutoSurest
+                    ? 'Target Odds Only (Auto-Surest)'
+                    : isPerLeg
+                      ? 'Each-Leg Success'
+                      : 'Estimated Ticket Success');
               const targetRate = isAutoSurest ? undefined : (t.targetSuccessRate ?? t.minSuccessRate);
               const settlement = evaluateTicketOutcome(t.legs || [], matchSnapshots);
               const storageTag: StorageTag = t._storageLocation || (userId ? 'web_only' : 'phone_only');
@@ -426,6 +436,8 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
                       ? 'border-emerald-500/45'
                       : settlement.overallStatus === 'LOST'
                       ? 'border-rose-500/40'
+                      : isRemix
+                      ? 'border-fuchsia-500/35'
                       : isAutoSurest
                       ? 'border-cyan-500/35'
                       : isPerLeg
@@ -438,7 +450,11 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
                       <div className="text-xs font-mono font-bold text-emerald-400 flex flex-wrap items-center gap-2">
                         <span
                           className={`px-2 py-0.5 rounded-md font-sans text-[10px] font-extrabold uppercase tracking-wider border ${
-                            isPerLeg
+                            isRemix
+                              ? 'bg-fuchsia-500/15 border-fuchsia-500/40 text-fuchsia-300'
+                              : isAutoSurest
+                              ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                              : isPerLeg
                               ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
                               : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                           }`}

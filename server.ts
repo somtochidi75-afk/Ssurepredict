@@ -4,6 +4,18 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  appendRemixPatternExplanation,
+  classifySelectionMarketStyle,
+  formatRemixMarketStyleLabel,
+  getRemixConfidenceFloor,
+  isSameFixtureAsOriginal,
+  normalizeRemixMarketStyle,
+  sanitizeRemixPattern,
+  type RemixLegTemplate,
+  type RemixMarketStyle,
+  type RemixPattern,
+} from './src/utils/remixPattern.ts';
+import {
   buildAnalyticsIndex,
   buildCorrectScorePrediction,
   buildGameTicket,
@@ -57,6 +69,7 @@ import {
   type BasketballMatch,
   type BasketballTicketRequest,
 } from './basketballEngine.ts';
+import { GoogleGenAI } from '@google/genai';
 import {
   enrichEspnBasketballMatchSummary,
   syncBasketballMatches,
@@ -66,7 +79,26 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = express();
-app.use(express.json());
+const defaultJsonParser = express.json({ limit: '512kb' });
+const remixJsonParser = express.json({ limit: '6mb' });
+app.use((req, res, next) => {
+  if (req.path === '/api/ticket/remix-extract') {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('application/json')) {
+      return remixJsonParser(req, res, (err) => {
+        if (err) {
+          return res.status(413).json({
+            error: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.',
+            manualRequired: true,
+          });
+        }
+        return next();
+      });
+    }
+    return next();
+  }
+  return defaultJsonParser(req, res, next);
+});
 
 app.use('/api', (_req, res, next) => {
   res.setHeader('Content-Type', 'application/json');
@@ -2730,6 +2762,421 @@ function getExpandedMatchesForTickets(): { match: NormalizedMatch; selections: O
   return results;
 }
 
+const MAX_REMIX_IMAGE_BYTES = 4 * 1024 * 1024;
+const ALLOWED_REMIX_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+]);
+
+function getGeminiServerClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function normalizeImageMime(raw: string | undefined | null): string {
+  const clean = String(raw || '').split(';')[0].trim().toLowerCase();
+  if (clean === 'image/jpg') return 'image/jpeg';
+  return clean;
+}
+
+function detectImageMimeFromBytes(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
+async function readMultipartImageUpload(
+  req: express.Request,
+  contentType: string
+): Promise<{ buffer: Buffer; mimeType: string } | { error: string; status: number }> {
+  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = boundaryMatch?.[1] || boundaryMatch?.[2];
+  if (!boundary) {
+    return { error: 'Invalid upload format. Please upload an image or enter Target Total Odds manually.', status: 400 };
+  }
+
+  const maxRawBody = MAX_REMIX_IMAGE_BYTES + 256 * 1024;
+  const chunks: Buffer[] = [];
+  let total = 0;
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      req.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > maxRawBody) {
+          reject(new Error('PAYLOAD_TOO_LARGE'));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on('end', () => resolve());
+      req.on('error', (err) => reject(err));
+    });
+  } catch (err: any) {
+    if (err?.message === 'PAYLOAD_TOO_LARGE') {
+      return {
+        error: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.',
+        status: 413,
+      };
+    }
+    return { error: 'Upload interrupted. Please retry or enter Target Total Odds manually.', status: 400 };
+  }
+
+  const raw = Buffer.concat(chunks);
+  const boundaryBuf = Buffer.from(`--${boundary}`);
+  let pos = raw.indexOf(boundaryBuf);
+  while (pos !== -1) {
+    const partStart = pos + boundaryBuf.length;
+    if (raw.subarray(partStart, partStart + 2).toString('ascii') === '--') break;
+    const headerStart = raw.subarray(partStart, partStart + 2).toString('ascii') === '\r\n' ? partStart + 2 : partStart;
+    const headerEnd = raw.indexOf(Buffer.from('\r\n\r\n'), headerStart);
+    if (headerEnd === -1) break;
+    const headerText = raw.subarray(headerStart, headerEnd).toString('utf8');
+    const bodyStart = headerEnd + 4;
+    const nextBoundary = raw.indexOf(boundaryBuf, bodyStart);
+    if (nextBoundary === -1) break;
+    const bodyEnd = raw.subarray(nextBoundary - 2, nextBoundary).toString('ascii') === '\r\n' ? nextBoundary - 2 : nextBoundary;
+
+    const ctMatch = headerText.match(/content-type:\s*([^\r\n]+)/i);
+    if (ctMatch && ctMatch[1].toLowerCase().includes('image/')) {
+      const fileBuf = raw.subarray(bodyStart, bodyEnd);
+      if (fileBuf.length > MAX_REMIX_IMAGE_BYTES) {
+        return {
+          error: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.',
+          status: 413,
+        };
+      }
+      const mimeType = normalizeImageMime(ctMatch[1]);
+      return { buffer: fileBuf, mimeType };
+    }
+    pos = nextBoundary;
+  }
+
+  return { error: 'No image file found in upload. Please pick a PNG, JPG, or WebP slip image.', status: 400 };
+}
+
+const remixExtractCache = new Map<string, { payload: Record<string, unknown>; expiresAt: number }>();
+const REMIX_CACHE_TTL_MS = 15 * 60 * 1000;
+const REMIX_CACHE_MAX_ENTRIES = 50;
+
+app.post('/api/ticket/remix-extract', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    let imageBuffer: Buffer | null = null;
+    let mimeType = '';
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+
+    if (contentType.includes('multipart/form-data')) {
+      const parsed = await readMultipartImageUpload(req, String(req.headers['content-type'] || ''));
+      if ('error' in parsed) {
+        return res.status(parsed.status).json({ error: parsed.error, manualRequired: true });
+      }
+      imageBuffer = parsed.buffer;
+      mimeType = parsed.mimeType;
+    } else {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const rawInput = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
+      if (!rawInput) {
+        return res.status(400).json({
+          error: 'Please upload a bet slip image or enter the Target Total Odds manually.',
+          manualRequired: true,
+        });
+      }
+
+      let base64Data = rawInput;
+      const dataUrlMatch = rawInput.match(/^data:([^;]+);base64,(.+)$/s);
+      if (dataUrlMatch) {
+        mimeType = normalizeImageMime(dataUrlMatch[1]);
+        base64Data = dataUrlMatch[2].replace(/\s+/g, '');
+      } else {
+        mimeType = normalizeImageMime(body.mimeType);
+        base64Data = rawInput.replace(/\s+/g, '');
+      }
+
+      if (base64Data.length > Math.ceil((MAX_REMIX_IMAGE_BYTES * 4) / 3) + 64) {
+        return res.status(413).json({
+          error: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.',
+          manualRequired: true,
+        });
+      }
+      imageBuffer = Buffer.from(base64Data, 'base64');
+    }
+
+    if (!imageBuffer || imageBuffer.length === 0) {
+      return res.status(400).json({
+        error: 'Uploaded image could not be read. Please enter the Target Total Odds manually.',
+        manualRequired: true,
+      });
+    }
+    if (imageBuffer.length > MAX_REMIX_IMAGE_BYTES) {
+      return res.status(413).json({
+        error: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.',
+        manualRequired: true,
+      });
+    }
+
+    const sniffedMime = detectImageMimeFromBytes(imageBuffer);
+    const finalMime = sniffedMime || mimeType;
+    if (!finalMime || !ALLOWED_REMIX_IMAGE_MIMES.has(finalMime)) {
+      return res.status(400).json({
+        error: 'Unsupported image format. Please upload a PNG, JPG, GIF, or WebP slip image.',
+        manualRequired: true,
+      });
+    }
+
+    // Serve cached extraction immediately for repeated uploads of the same image
+    const imageHash = crypto.createHash('sha256').update(imageBuffer).digest('hex');
+    const cached = remixExtractCache.get(imageHash);
+    if (cached && cached.expiresAt > Date.now()) {
+      return res.status(200).json(cached.payload);
+    }
+
+    const ai = getGeminiServerClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: 'Slip image scanning is unavailable right now (AI key not configured). Please enter Target Total Odds manually below.',
+        manualRequired: true,
+      });
+    }
+
+    const extractionPrompt =
+      'Inspect this sports betting slip screenshot carefully and extract:\n' +
+      '1. The final combined Total Odds (convert American or fractional odds to decimal odds).\n' +
+      '2. The total number of selections/legs visible.\n' +
+      '3. For EVERY visible leg, extract: the match fixture ("Home vs Away"), the exact marketCategory (use exact canonical names like "HOME_WIN", "AWAY_WIN", "DRAW", "DOUBLE_CHANCE_1X", "DOUBLE_CHANCE_X2", "DOUBLE_CHANCE_12", "EARLY_PAYOUT_1UP", "EARLY_PAYOUT_2UP", "DRAW_NO_BET", "OVER_1_5", "OVER_2_5", "OVER_3_5", "UNDER_2_5", "UNDER_3_5", "UNDER_4_5", "BTTS_YES", "BTTS_NO", "HANDICAP", "CORNERS", "CARDS", "MONEYLINE_HOME", "MONEYLINE_AWAY", "SPREAD", "TOTAL_OVER", "TOTAL_UNDER"), the exact selection text shown on the slip, the numeric line if any (e.g., 1.5, 2.5, 3.5), and the individual leg decimalOdds if visible.\n' +
+      'CRITICAL: Do NOT invent markets or legs that are not clearly visible on the slip. Do NOT output "CORNERS", "CARDS", or "HANDICAP" unless literally shown on the slip.';
+
+    const timeoutPromise = new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), 20_000)
+    );
+
+    const interaction = await Promise.race([
+      ai.interactions.create({
+        model: 'gemini-helium',
+        store: false,
+        system_instruction:
+          'You are an accurate sports betting slip OCR extractor. Always return valid JSON matching the schema. Convert combined and individual leg odds to decimal format. Capture the exact market type of every visible leg accurately (distinguish Home Win vs Away Win, 1X vs X2, Over 1.5 vs Over 2.5, BTTS Yes vs BTTS No, Draw No Bet). Never invent markets not visible on the image. If total odds are unreadable or absent, set readable to false and totalOdds to null.',
+        generation_config: { thinking_level: 'low' },
+        input: [
+          {
+            type: 'image',
+            mime_type: finalMime,
+            data: imageBuffer.toString('base64'),
+          },
+          {
+            type: 'text',
+            text: extractionPrompt,
+          },
+        ],
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              readable: { type: 'boolean' },
+              totalOdds: { type: ['number', 'null'] },
+              legCount: { type: ['integer', 'null'] },
+              legs: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    match: { type: 'string' },
+                    marketCategory: { type: 'string' },
+                    selection: { type: 'string' },
+                    line: { type: ['number', 'null'] },
+                    decimalOdds: { type: ['number', 'null'] },
+                  },
+                  required: ['match', 'marketCategory', 'selection', 'line', 'decimalOdds'],
+                },
+              },
+              detectedMarkets: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              note: { type: 'string' },
+            },
+            required: ['readable', 'totalOdds', 'legCount', 'legs', 'detectedMarkets', 'note'],
+          },
+        },
+      }),
+      timeoutPromise,
+    ]);
+
+    const rawText = interaction.output_text?.trim() || '';
+    if (!rawText) {
+      return res.status(422).json({
+        error: 'Could not read odds clearly from this image—please enter Target Total Odds manually below.',
+        manualRequired: true,
+      });
+    }
+
+    let parsedJson: any;
+    try {
+      parsedJson = JSON.parse(rawText);
+    } catch {
+      return res.status(422).json({
+        error: 'Could not parse odds from this image—please enter Target Total Odds manually below.',
+        manualRequired: true,
+      });
+    }
+
+    const totalOddsNum =
+      typeof parsedJson?.totalOdds === 'number' && Number.isFinite(parsedJson.totalOdds)
+        ? Math.round(parsedJson.totalOdds * 100) / 100
+        : null;
+    const legCountNum =
+      typeof parsedJson?.legCount === 'number' &&
+      Number.isInteger(parsedJson.legCount) &&
+      parsedJson.legCount >= 1 &&
+      parsedJson.legCount <= 60
+        ? parsedJson.legCount
+        : null;
+
+    // Normalize every extracted leg into canonical RemixLegTemplate entries
+    const normalizedLegs: RemixLegTemplate[] = [];
+    const allowedStyleSet = new Set<RemixMarketStyle>();
+    const originalMatchesSet = new Set<string>();
+    if (Array.isArray(parsedJson?.legs)) {
+      for (let i = 0; i < Math.min(30, parsedJson.legs.length); i++) {
+        const rawLeg = parsedJson.legs[i];
+        if (!rawLeg || typeof rawLeg !== 'object') continue;
+        const matchStr = typeof rawLeg.match === 'string' ? rawLeg.match.trim().slice(0, 120) : '';
+        const selectionStr = typeof rawLeg.selection === 'string' ? rawLeg.selection.trim().slice(0, 80) : '';
+        const marketCatStr = typeof rawLeg.marketCategory === 'string' ? rawLeg.marketCategory.trim().slice(0, 60) : '';
+        const lineNum =
+          typeof rawLeg.line === 'number' && Number.isFinite(rawLeg.line) && rawLeg.line >= 0.5 && rawLeg.line <= 400
+            ? Math.round(rawLeg.line * 10) / 10
+            : null;
+        const decOdds =
+          typeof rawLeg.decimalOdds === 'number' &&
+          Number.isFinite(rawLeg.decimalOdds) &&
+          rawLeg.decimalOdds >= 1.01 &&
+          rawLeg.decimalOdds <= 500
+            ? Math.round(rawLeg.decimalOdds * 100) / 100
+            : null;
+
+        const style = normalizeRemixMarketStyle({
+          marketStyle: marketCatStr,
+          marketCategory: marketCatStr,
+          selection: selectionStr,
+          line: lineNum,
+          match: matchStr,
+        });
+        if (!style) continue;
+        allowedStyleSet.add(style);
+        if (matchStr.length >= 5) originalMatchesSet.add(matchStr);
+        normalizedLegs.push({
+          index: normalizedLegs.length,
+          marketStyle: style,
+          marketLabel: formatRemixMarketStyleLabel(style),
+          rawText: selectionStr || formatRemixMarketStyleLabel(style),
+          decimalOdds: decOdds,
+          line: lineNum,
+          ...(matchStr ? { originalMatch: matchStr } : {}),
+        });
+      }
+    }
+
+    // Only normalize detectedMarkets fallback if per-leg array produced zero styles
+    if (allowedStyleSet.size === 0 && Array.isArray(parsedJson?.detectedMarkets)) {
+      for (const m of parsedJson.detectedMarkets.slice(0, 12)) {
+        const style = normalizeRemixMarketStyle({ marketLabel: String(m || '') });
+        if (style) allowedStyleSet.add(style);
+      }
+    }
+
+    const detectedMarkets =
+      allowedStyleSet.size > 0
+        ? Array.from(allowedStyleSet).map((s) => formatRemixMarketStyleLabel(s))
+        : Array.isArray(parsedJson?.detectedMarkets)
+          ? parsedJson.detectedMarkets
+              .map((m: unknown) => String(m || '').trim().slice(0, 48))
+              .filter(Boolean)
+              .slice(0, 6)
+          : [];
+
+    const remixPattern: RemixPattern | null =
+      allowedStyleSet.size > 0
+        ? {
+            legs: normalizedLegs,
+            allowedMarketStyles: Array.from(allowedStyleSet),
+            originalMatches: Array.from(originalMatchesSet),
+            targetLegCount: legCountNum || (normalizedLegs.length > 0 ? normalizedLegs.length : null),
+          }
+        : null;
+
+    const note = typeof parsedJson?.note === 'string' ? parsedJson.note.trim().slice(0, 200) : '';
+
+    if (!parsedJson?.readable || !totalOddsNum || totalOddsNum < 1.05 || totalOddsNum > 50000) {
+      return res.status(422).json({
+        error:
+          'Could not read the Total Odds clearly from this slip image—please double-check or enter Target Total Odds manually below.',
+        manualRequired: true,
+        legCount: legCountNum || (normalizedLegs.length > 0 ? normalizedLegs.length : null),
+        detectedMarkets,
+        remixPattern,
+        note,
+      });
+    }
+
+    const responsePayload = {
+      readable: true,
+      totalOdds: Math.min(5000, totalOddsNum),
+      rawTotalOdds: totalOddsNum,
+      legCount: legCountNum || (normalizedLegs.length > 0 ? normalizedLegs.length : null),
+      detectedMarkets,
+      remixPattern,
+      note:
+        note ||
+        (detectedMarkets.length > 0
+          ? `Extracted ${totalOddsNum.toFixed(2)}x across exact markets: ${detectedMarkets.join(', ')}.`
+          : `Extracted ${totalOddsNum.toFixed(2)}x total odds from slip.`),
+    };
+
+    if (remixExtractCache.size >= REMIX_CACHE_MAX_ENTRIES) {
+      const oldestKey = remixExtractCache.keys().next().value;
+      if (oldestKey) remixExtractCache.delete(oldestKey);
+    }
+    remixExtractCache.set(imageHash, {
+      payload: responsePayload,
+      expiresAt: Date.now() + REMIX_CACHE_TTL_MS,
+    });
+
+    return res.status(200).json(responsePayload);
+  } catch (err: any) {
+    console.error('[POST /api/ticket/remix-extract] Error:', err?.message || err);
+    const msg =
+      err?.message === 'GEMINI_TIMEOUT'
+        ? 'Slip scanning timed out—please enter Target Total Odds manually below.'
+        : err?.status === 429
+          ? 'Slip scanning quota is busy right now—please enter Target Total Odds manually below.'
+          : 'Could not scan this slip image right now—please enter Target Total Odds manually below.';
+    if (!res.headersSent) {
+      return res.status(err?.message === 'GEMINI_TIMEOUT' ? 504 : 500).json({
+        error: msg,
+        manualRequired: true,
+      });
+    }
+  }
+});
+
 app.post('/api/ticket/generate', (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   try {
@@ -2740,16 +3187,19 @@ app.post('/api/ticket/generate', (req, res) => {
         ? 'per-leg'
         : body.ticketMode === 'auto-surest'
           ? 'auto-surest'
-          : 'combined';
+          : body.ticketMode === 'remix'
+            ? 'remix'
+            : 'combined';
+    const isMaxSuccessMode = ticketMode === 'auto-surest' || ticketMode === 'remix';
     const rawRate = Number(body.targetSuccessRate ?? body.minSuccessRate);
-    const requestedSuccessRate =
-      ticketMode === 'auto-surest'
-        ? 0
-        : Number.isFinite(rawRate)
-          ? Math.max(20, Math.min(97, rawRate))
-          : 70;
+    const requestedSuccessRate = isMaxSuccessMode
+      ? 0
+      : Number.isFinite(rawRate)
+        ? Math.max(20, Math.min(97, rawRate))
+        : 70;
     const rawTargetOdds = Number(body.targetOdds);
     const safeTargetOdds = Number.isFinite(rawTargetOdds) ? Math.max(1.1, Math.min(5000, rawTargetOdds)) : 2.0;
+    const remixPattern = ticketMode === 'remix' ? sanitizeRemixPattern(body.remixPattern) : null;
 
     const ticketReq: GameTicketRequest = {
       ticketMode,
@@ -2767,6 +3217,7 @@ app.post('/api/ticket/generate', (req, res) => {
       variationSeed: Number.isFinite(Number(body.variationSeed)) ? Math.max(0, Number(body.variationSeed)) : 0,
       excludedMatchIds: Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : [],
       excludedSelectionIds: Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : [],
+      remixPattern,
     };
     const expanded = getExpandedMatchesForTickets();
     const ticket = buildGameTicket(expanded, lagosToday, ticketReq);
@@ -2795,11 +3246,27 @@ app.post('/api/ticket/swap-leg', (req, res) => {
         ? 'per-leg'
         : body.ticketMode === 'auto-surest'
           ? 'auto-surest'
-          : 'combined';
-    const isAutoSurest = ticketMode === 'auto-surest';
-    const minSuccessRate = isAutoSurest
-      ? 20
-      : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
+          : body.ticketMode === 'remix'
+            ? 'remix'
+            : 'combined';
+    const isRemix = ticketMode === 'remix';
+    const isAutoSurest = ticketMode === 'auto-surest' || isRemix;
+    const remixPattern = isRemix ? sanitizeRemixPattern(body.remixPattern) : null;
+    const swapMarketStyle = isRemix
+      ? normalizeRemixMarketStyle({ marketStyle: typeof body.swapMarketStyle === 'string' ? body.swapMarketStyle : null })
+      : null;
+    const allowedRemixStyles = remixPattern
+      ? new Set<RemixMarketStyle>(remixPattern.allowedMarketStyles)
+      : swapMarketStyle
+        ? new Set<RemixMarketStyle>([swapMarketStyle])
+        : null;
+    const minSuccessRate = isRemix
+      ? swapMarketStyle
+        ? getRemixConfidenceFloor(swapMarketStyle)
+        : 68
+      : isAutoSurest
+        ? 20
+        : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
     const scheduleScope = normalizeScheduleScope(body.scheduleScope, lagosToday, body.dates);
     const targetDates = resolveScheduleScopeTargetDates(scheduleScope, lagosToday, body.dates);
     const targetDateSet = targetDates ? new Set(targetDates) : null;
@@ -2814,24 +3281,34 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     if (matchId) excludedMatchIds.add(matchId);
 
     const expanded = getExpandedMatchesForTickets();
-    const candidates: { match: NormalizedMatch; sel: OddsSelection; score: number }[] = [];
+    const candidates: { match: NormalizedMatch; sel: OddsSelection; style: RemixMarketStyle | null; score: number }[] = [];
 
     for (const { match, selections } of expanded) {
       if (targetDateSet && !targetDateSet.has(match.date)) continue;
       if (!matchesCompetitionFilter(match, compFilter)) continue;
       if (excludedMatchIds.has(match.id)) continue;
+      if (remixPattern?.originalMatches.length && isSameFixtureAsOriginal(match, remixPattern.originalMatches)) continue;
 
       for (const s of selections) {
         if (excludedSelectionIds.has(s.id)) continue;
         if (isCombinedOutcomeSelection(s, match)) continue;
-        if (s.estimatedProb < minSuccessRate) continue;
+        const style = classifySelectionMarketStyle(s, 'football');
+        if (isRemix && allowedRemixStyles) {
+          if (!style) continue;
+          if (swapMarketStyle && style !== swapMarketStyle) continue;
+          if (!swapMarketStyle && !allowedRemixStyles.has(style)) continue;
+          if (s.estimatedProb < getRemixConfidenceFloor(style)) continue;
+        } else if (s.estimatedProb < minSuccessRate) {
+          continue;
+        }
         const oddsDiff = Math.abs(Math.log(s.decimalOdds) - Math.log(targetLegOdds));
         const score = isAutoSurest
-          ? -s.estimatedProb * 0.03 + oddsDiff * 0.35
+          ? -s.estimatedProb * 0.04 + oddsDiff * 0.35
           : oddsDiff + (minSuccessRate >= 70 ? -s.estimatedProb * 0.004 : 0);
         candidates.push({
           match,
           sel: s,
+          style,
           score,
         });
       }
@@ -2841,9 +3318,11 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     const pick = candidates[0];
     if (!pick) {
       return res.status(404).json({
-        error: isAutoSurest
-          ? 'No alternative qualifying selection is available for this schedule filter.'
-          : 'No alternative qualifying selection is available for this success rate and schedule filter.',
+        error: isRemix && allowedRemixStyles
+          ? `No other high-confidence (68%+) game matches ${swapMarketStyle ? formatRemixMarketStyleLabel(swapMarketStyle) : 'your slip\'s exact markets'} for this date filter.`
+          : isAutoSurest
+            ? 'No alternative qualifying selection is available for this schedule filter.'
+            : 'No alternative qualifying selection is available for this success rate and schedule filter.',
       });
     }
 
@@ -2872,11 +3351,26 @@ app.post('/api/ticket/swap-leg', (req, res) => {
         probabilityPct: pick.sel.estimatedProb,
         provider: pick.sel.provider,
         isLiveOdds: pick.sel.isLiveOdds,
-        whyProbability: pick.sel.whyProbability,
+        ...(isRemix && pick.style
+          ? {
+              mirroredMarketStyle: pick.style,
+              mirroredMarketLabel: formatRemixMarketStyleLabel(pick.style),
+              whyProbability: appendRemixPatternExplanation(
+                pick.sel.whyProbability,
+                pick.style,
+                targetLegOdds,
+                pick.sel.decimalOdds,
+                pick.sel.estimatedProb
+              ),
+            }
+          : { whyProbability: pick.sel.whyProbability }),
       },
     });
   } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to swap ticket leg.' });
+    console.error('[POST /api/ticket/swap-leg] Error:', err?.message || err);
+    if (!res.headersSent) {
+      return res.status(500).json({ error: 'Server is busy—please retry swapping this leg.' });
+    }
   }
 });
 
@@ -3270,10 +3764,12 @@ app.post('/api/basketball/ticket/generate', async (req, res) => {
         ? 'per-leg'
         : body.ticketMode === 'auto-surest'
           ? 'auto-surest'
-          : 'combined';
+          : body.ticketMode === 'remix'
+            ? 'remix'
+            : 'combined';
     const rawRate = Number(body.targetSuccessRate ?? body.minSuccessRate);
     const requestedRate =
-      ticketMode === 'auto-surest'
+      ticketMode === 'auto-surest' || ticketMode === 'remix'
         ? 0
         : Number.isFinite(rawRate)
           ? Math.max(20, Math.min(97, rawRate))
@@ -3297,6 +3793,7 @@ app.post('/api/basketball/ticket/generate', async (req, res) => {
       variationSeed: Number.isFinite(Number(body.variationSeed)) ? Math.max(0, Number(body.variationSeed)) : 0,
       excludedMatchIds: Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : [],
       excludedSelectionIds: Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : [],
+      remixPattern: ticketMode === 'remix' ? sanitizeRemixPattern(body.remixPattern) : null,
     };
 
     const poolItems = basketballDatabase.matches
@@ -3328,11 +3825,20 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
         ? 'per-leg'
         : body.ticketMode === 'auto-surest'
           ? 'auto-surest'
-          : 'combined';
-    const isAutoSurest = ticketMode === 'auto-surest';
-    const minSuccessRate = isAutoSurest
-      ? 20
-      : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
+          : body.ticketMode === 'remix'
+            ? 'remix'
+            : 'combined';
+    const isRemix = ticketMode === 'remix';
+    const isAutoSurest = ticketMode === 'auto-surest' || isRemix;
+    const remixPattern = isRemix ? sanitizeRemixPattern(body.remixPattern) : null;
+    const swapMarketStyle = isRemix
+      ? normalizeRemixMarketStyle({ marketStyle: typeof body.swapMarketStyle === 'string' ? body.swapMarketStyle : null })
+      : null;
+    const minSuccessRate = isRemix
+      ? 68
+      : isAutoSurest
+        ? 20
+        : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
     const scheduleScope = normalizeScheduleScope(body.scheduleScope, lagosToday, body.dates);
     const targetDates = resolveScheduleScopeTargetDates(scheduleScope, lagosToday, body.dates);
     const targetDateSet = targetDates ? new Set(targetDates) : null;
@@ -3346,23 +3852,26 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
     if (matchId) excludedMatchIds.add(matchId);
     if (currentSelectionId) excludedSelectionIds.add(currentSelectionId);
 
-    const candidates: { match: BasketballMatch; sel: OddsSelection; score: number }[] = [];
+    const candidates: { match: BasketballMatch; sel: OddsSelection; style: RemixMarketStyle | null; score: number }[] = [];
     for (const match of basketballDatabase.matches) {
       if (match.status !== 'LIVE' && match.status !== 'UPCOMING') continue;
       if (targetDateSet && !targetDateSet.has(match.date)) continue;
       if (!matchesCompetitionFilter(match, compFilter)) continue;
       if (excludedMatchIds.has(match.id)) continue;
+      if (remixPattern?.originalMatches.length && isSameFixtureAsOriginal(match, remixPattern.originalMatches)) continue;
 
       const sels = generateBasketballSelections(match);
       for (const sel of sels) {
         if (excludedSelectionIds.has(sel.id)) continue;
         if (isCombinedOutcomeSelection(sel, match)) continue;
+        const style = classifySelectionMarketStyle(sel, 'basketball');
+        if (isRemix && swapMarketStyle && style !== swapMarketStyle) continue;
         if (sel.estimatedProb < minSuccessRate) continue;
         const oddsDiff = Math.abs(Math.log(sel.decimalOdds) - Math.log(targetLegOdds));
         const score = isAutoSurest
-          ? -sel.estimatedProb * 0.03 + oddsDiff * 0.35
+          ? -sel.estimatedProb * 0.04 + oddsDiff * 0.35
           : oddsDiff + (minSuccessRate >= 70 ? -sel.estimatedProb * 0.004 : 0);
-        candidates.push({ match, sel, score });
+        candidates.push({ match, sel, style, score });
       }
     }
 
@@ -3370,7 +3879,9 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
     const pick = candidates[0];
     if (!pick) {
       return res.status(404).json({
-        error: 'No alternative qualifying basketball game is available for this filter.',
+        error: isRemix && swapMarketStyle
+          ? `No other high-confidence (68%+) basketball game matches ${formatRemixMarketStyleLabel(swapMarketStyle)}.`
+          : 'No alternative qualifying basketball game is available for this filter.',
       });
     }
     return res.status(200).json({
@@ -3398,7 +3909,19 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
         probabilityPct: pick.sel.estimatedProb,
         provider: pick.sel.provider,
         isLiveOdds: pick.sel.isLiveOdds,
-        whyProbability: pick.sel.whyProbability,
+        ...(isRemix && pick.style
+          ? {
+              mirroredMarketStyle: pick.style,
+              mirroredMarketLabel: formatRemixMarketStyleLabel(pick.style),
+              whyProbability: appendRemixPatternExplanation(
+                pick.sel.whyProbability,
+                pick.style,
+                targetLegOdds,
+                pick.sel.decimalOdds,
+                pick.sel.estimatedProb
+              ),
+            }
+          : { whyProbability: pick.sel.whyProbability }),
       },
     });
   } catch (err: any) {

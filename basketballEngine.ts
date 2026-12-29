@@ -18,6 +18,15 @@ import {
   type ScheduleScope,
 } from './analyticsEngine.ts';
 import { getCompetitionRegion, type CompetitionRegion } from './src/utils/competitionRegions.ts';
+import {
+  appendRemixPatternExplanation,
+  classifySelectionMarketStyle,
+  formatRemixMarketStyleLabel,
+  getRemixConfidenceFloor,
+  isSameFixtureAsOriginal,
+  type RemixMarketStyle,
+  type RemixPattern,
+} from './src/utils/remixPattern.ts';
 
 export type BasketballDataProvider = 'ESPN' | 'sportapi.ai' | 'AllSportsAPI';
 
@@ -145,7 +154,7 @@ export interface BasketballProjectedScoreResult {
 }
 
 export interface BasketballTicketRequest {
-  ticketMode?: 'combined' | 'per-leg' | 'auto-surest';
+  ticketMode?: 'combined' | 'per-leg' | 'auto-surest' | 'remix';
   targetOdds: number;
   minSuccessRate: number;
   targetSuccessRate?: number;
@@ -156,6 +165,7 @@ export interface BasketballTicketRequest {
   variationSeed?: number;
   excludedMatchIds?: string[];
   excludedSelectionIds?: string[];
+  remixPattern?: RemixPattern | null;
 }
 
 export interface BasketballTicketResult extends GameTicketResult {
@@ -630,22 +640,28 @@ export function buildBasketballTicket(
   lagosToday: string,
   req: BasketballTicketRequest
 ): BasketballTicketResult {
-  const mode: 'combined' | 'per-leg' | 'auto-surest' =
+  const mode: 'combined' | 'per-leg' | 'auto-surest' | 'remix' =
     req.ticketMode === 'per-leg'
       ? 'per-leg'
       : req.ticketMode === 'auto-surest'
         ? 'auto-surest'
-        : 'combined';
+        : req.ticketMode === 'remix'
+          ? 'remix'
+          : 'combined';
+  const isRemix = mode === 'remix';
   const isAutoSurest = mode === 'auto-surest';
+  const isMaxSuccessMode = isAutoSurest || isRemix;
   const isPerLeg = mode === 'per-leg';
   const modeLabel = isPerLeg
     ? 'Each-Leg Success'
-    : isAutoSurest
-      ? 'Target Odds Only (Auto-Surest)'
-      : 'Estimated Ticket Success';
+    : isRemix
+      ? 'Remix (Max Success Rate)'
+      : isAutoSurest
+        ? 'Target Odds Only (Auto-Surest)'
+        : 'Estimated Ticket Success';
   const targetOdds = clamp(Number(req.targetOdds) || 2.0, 1.1, 5000);
   const targetLog = Math.log(targetOdds);
-  const targetSuccessRate = isAutoSurest
+  const targetSuccessRate = isMaxSuccessMode
     ? 0
     : clamp(Number(req.targetSuccessRate ?? req.minSuccessRate) || 70, 20, 97);
   const scheduleScope = normalizeScheduleScope(req.scheduleScope, lagosToday, req.dates);
@@ -656,6 +672,12 @@ export function buildBasketballTicket(
   const excludedSelections = new Set(req.excludedSelectionIds || []);
   const seed = Math.max(0, Number(req.variationSeed) || 0);
 
+  const remixPattern =
+    isRemix && req.remixPattern && req.remixPattern.allowedMarketStyles?.length > 0
+      ? req.remixPattern
+      : null;
+  const remixOriginalMatches = remixPattern?.originalMatches || [];
+
   // Strictly one entry per unique game ID
   const seenIds = new Set<string>();
   const scoped = poolItems.filter(({ match }) => {
@@ -663,16 +685,178 @@ export function buildBasketballTicket(
     if (targetDateSet && !targetDateSet.has(match.date)) return false;
     if (!matchesCompetitionFilter(match, compFilter)) return false;
     if (excludedMatches.has(match.id)) return false;
+    if (remixOriginalMatches.length > 0 && isSameFixtureAsOriginal(match, remixOriginalMatches)) return false;
     if (seenIds.has(match.id)) return false;
     seenIds.add(match.id);
     return true;
   });
 
-  const legFloor = isAutoSurest
-    ? 20
-    : isPerLeg
-      ? targetSuccessRate
-      : Math.max(35, targetSuccessRate - 15);
+  // Strict per-slot Remix Pattern Mirroring for Basketball
+  if (isRemix && remixPattern) {
+    const allowedStyles = new Set<RemixMarketStyle>(remixPattern.allowedMarketStyles);
+    const mirroredLabels = remixPattern.allowedMarketStyles.map((st) => formatRemixMarketStyleLabel(st));
+    const scopePhrase = scheduleScope === 'all' ? '' : `${formatScheduleScopeLabel(scheduleScope)} `;
+
+    // Map generic football-style names only if basketball slip wasn't explicitly labeled
+    const normalizeBasketballStyle = (st: RemixMarketStyle): RemixMarketStyle | null => {
+      if (st === 'HOME_WIN' || st === 'MONEYLINE_HOME' || st === 'DRAW_NO_BET') return 'MONEYLINE_HOME';
+      if (st === 'AWAY_WIN' || st === 'MONEYLINE_AWAY') return 'MONEYLINE_AWAY';
+      if (st === 'SPREAD' || st === 'HANDICAP') return 'SPREAD';
+      if (st === 'TOTAL_OVER' || st === 'OVER_1_5' || st === 'OVER_2_5' || st === 'OVER_3_5') return 'TOTAL_OVER';
+      if (st === 'TOTAL_UNDER' || st === 'UNDER_2_5' || st === 'UNDER_3_5' || st === 'UNDER_4_5') return 'TOTAL_UNDER';
+      return null;
+    };
+
+    const allowedBbStyles = new Set<RemixMarketStyle>();
+    for (const st of allowedStyles) {
+      const mapped = normalizeBasketballStyle(st);
+      if (mapped) allowedBbStyles.add(mapped);
+    }
+
+    const templateSlots =
+      remixPattern.legs.length > 0
+        ? remixPattern.legs
+        : remixPattern.allowedMarketStyles.map((st, idx) => ({
+            index: idx,
+            marketStyle: st,
+            marketLabel: formatRemixMarketStyleLabel(st),
+            rawText: formatRemixMarketStyleLabel(st),
+            decimalOdds: null,
+            line: null,
+          }));
+    const requestedLegs = remixPattern.targetLegCount || templateSlots.length;
+    const slots =
+      templateSlots.length >= requestedLegs
+        ? templateSlots.slice(0, requestedLegs)
+        : [
+            ...templateSlots,
+            ...Array.from({ length: Math.min(16, requestedLegs) - templateSlots.length }, (_, i) => {
+              const ref = templateSlots[i % templateSlots.length];
+              return { ...ref, index: templateSlots.length + i };
+            }),
+          ];
+
+    const usedIds = new Set<string>();
+    const chosenLegs: GameTicketLeg[] = [];
+    for (const slot of slots) {
+      const bbStyle = normalizeBasketballStyle(slot.marketStyle);
+      if (!bbStyle) continue;
+      const floor = getRemixConfidenceFloor(bbStyle);
+      const slotCands: { match: BasketballMatch; sel: OddsSelection; score: number }[] = [];
+      for (const { match, selections } of scoped) {
+        if (usedIds.has(match.id)) continue;
+        for (const sel of selections) {
+          if (excludedSelections.has(sel.id)) continue;
+          if (isCombinedOutcomeSelection(sel, match)) continue;
+          if (sel.decimalOdds < 1.04) continue;
+          if (classifySelectionMarketStyle(sel, 'basketball') !== bbStyle) continue;
+          if (sel.estimatedProb < floor) continue;
+          const oddsDiff =
+            slot.decimalOdds !== null
+              ? Math.abs(Math.log(sel.decimalOdds) - Math.log(Math.max(1.04, slot.decimalOdds)))
+              : 0;
+          slotCands.push({ match, sel, score: -sel.estimatedProb + oddsDiff * 4.5 });
+        }
+      }
+      if (slotCands.length === 0) continue;
+      slotCands.sort((a, b) => a.score - b.score || b.sel.estimatedProb - a.sel.estimatedProb);
+      const offset = seed > 0 && slotCands.length > 1 ? seed % Math.min(4, slotCands.length) : 0;
+      const picked = slotCands[offset] || slotCands[0];
+      usedIds.add(picked.match.id);
+      chosenLegs.push({
+        selectionId: picked.sel.id,
+        matchId: picked.match.id,
+        competitionId: picked.match.competitionId,
+        competition: picked.match.competition,
+        date: picked.match.date,
+        kickoff: picked.match.kickoff,
+        timezone: picked.match.timezone,
+        homeTeam: picked.match.homeTeam,
+        awayTeam: picked.match.awayTeam,
+        homeLogo: picked.match.homeLogo,
+        awayLogo: picked.match.awayLogo,
+        status: picked.match.status,
+        minute: picked.match.minute,
+        homeScore: picked.match.homeScore,
+        awayScore: picked.match.awayScore,
+        market: picked.sel.market,
+        marketLabel: picked.sel.marketLabel,
+        predictionLabel: picked.sel.selectionLabel,
+        shortPick: picked.sel.shortPick,
+        decimalOdds: picked.sel.decimalOdds,
+        probabilityPct: picked.sel.estimatedProb,
+        provider: picked.sel.provider,
+        isLiveOdds: picked.sel.isLiveOdds,
+        mirroredMarketStyle: bbStyle,
+        mirroredMarketLabel: formatRemixMarketStyleLabel(bbStyle),
+        whyProbability: appendRemixPatternExplanation(
+          picked.sel.whyProbability,
+          bbStyle,
+          slot.decimalOdds,
+          picked.sel.decimalOdds,
+          picked.sel.estimatedProb
+        ),
+      });
+    }
+
+    const rawOdds = chosenLegs.reduce((acc, l) => acc * l.decimalOdds, 1);
+    const actualCombinedOdds = chosenLegs.length > 0 ? round2(rawOdds) : 1;
+    const probProduct = chosenLegs.reduce((acc, l) => acc * (l.probabilityPct / 100), 1);
+    const estimatedTicketSuccessPct = chosenLegs.length > 0 ? round1(probProduct * 100) : 0;
+    const averageLegSuccessPct =
+      chosenLegs.length > 0
+        ? round1(chosenLegs.reduce((acc, l) => acc + l.probabilityPct, 0) / chosenLegs.length)
+        : 0;
+    const minLegSuccessPct =
+      chosenLegs.length > 0 ? round1(Math.min(...chosenLegs.map((l) => l.probabilityPct))) : 0;
+    const remixShortfall = chosenLegs.length < slots.length;
+    const marketsSummary = mirroredLabels.join(', ');
+    const note =
+      chosenLegs.length === 0
+        ? `No high-confidence ${scopePhrase}basketball games (68%+) matched your slip's exact markets (${marketsSummary}). Weak 50%–60% filler picks were skipped — widen your selected dates or competitions.`
+        : remixShortfall
+          ? `Found ${chosenLegs.length} of ${slots.length} high-confidence ${scopePhrase}basketball games matching your slip's exact markets (${marketsSummary}). Weak 50%–60% filler picks were skipped.`
+          : `Strictly mirrored ${chosenLegs.length} basketball legs using only your slip's exact markets (${marketsSummary}).`;
+
+    return {
+      sport: 'basketball',
+      ticketId: `BB-${Date.now().toString(36).toUpperCase().slice(-5)}`,
+      ticketMode: mode,
+      modeLabel: `Remix (${marketsSummary})`.slice(0, 64),
+      generatedAt: new Date().toISOString(),
+      targetOdds: round2(targetOdds),
+      actualCombinedOdds,
+      estimatedTicketSuccessPct,
+      averageLegSuccessPct,
+      minLegSuccessPct,
+      targetSuccessRate: 0,
+      minSuccessRate: 0,
+      scheduleScope,
+      legCount: chosenLegs.length,
+      targetAchieved:
+        chosenLegs.length > 0 && Math.abs(actualCombinedOdds - targetOdds) / targetOdds <= 0.25,
+      successRateAchieved: chosenLegs.length > 0,
+      availableMatchesCount: scoped.length,
+      qualifyingMatchesCount: chosenLegs.length,
+      suggestedLowerRate: null,
+      canSwitchToAllGames: scheduleScope !== 'all',
+      canLoosenCompetition: Boolean(compFilter && compFilter.length > 0),
+      canLowerTargetOdds: false,
+      note,
+      legs: chosenLegs,
+      mirroredMarketStyles: Array.from(allowedBbStyles).map((s) => formatRemixMarketStyleLabel(s)),
+      remixShortfall,
+      remixRequestedLegs: slots.length,
+    };
+  }
+
+  const legFloor = isRemix
+    ? 68
+    : isMaxSuccessMode
+      ? 20
+      : isPerLeg
+        ? targetSuccessRate
+        : Math.max(35, targetSuccessRate - 15);
 
   const candidates: { match: BasketballMatch; picks: OddsSelection[] }[] = [];
   for (const { match, selections } of scoped) {
@@ -719,7 +903,7 @@ export function buildBasketballTicket(
     scheduleScope,
     legCount: 0,
     targetAchieved: false,
-    successRateAchieved: isAutoSurest,
+    successRateAchieved: isMaxSuccessMode,
     availableMatchesCount: scoped.length,
     qualifyingMatchesCount: candidates.length,
     suggestedLowerRate: null,
@@ -799,8 +983,12 @@ export function buildBasketballTicket(
       const oddsErr = Math.abs(s.logOdds - targetLog);
       const avgProb = s.probSum / Math.max(1, s.legs.length);
       const ticketPct = s.prob * 100;
-      if (isAutoSurest) {
-        return oddsErr * 1.1 - avgProb * 0.015 - ticketPct * 0.008;
+      if (isMaxSuccessMode) {
+        const targetReachedPenalty = s.logOdds < targetLog - 0.16 ? (targetLog - s.logOdds) * 1.65 : 0;
+        const overshootPenalty = s.logOdds > targetLog + 0.18 ? (s.logOdds - targetLog) * 1.25 : 0;
+        const probProductBonus = isRemix ? 1.85 : 1.45;
+        const avgProbBonus = isRemix ? 0.008 : 0.006;
+        return oddsErr * 0.95 + targetReachedPenalty + overshootPenalty - s.prob * probProductBonus - avgProb * avgProbBonus;
       }
       if (isPerLeg) {
         return oddsErr - avgProb * 0.006;
@@ -821,7 +1009,7 @@ export function buildBasketballTicket(
   const averageLegSuccessPct = round1(best.probSum / best.legs.length);
   const minLegSuccessPct = round1(Math.min(...best.legs.map((l) => l.sel.estimatedProb)));
   const targetAchieved = Math.abs(actualCombinedOdds - targetOdds) / targetOdds <= 0.2;
-  const successRateAchieved = isAutoSurest
+  const successRateAchieved = isMaxSuccessMode
     ? true
     : isPerLeg
       ? minLegSuccessPct >= targetSuccessRate - 0.1
@@ -878,7 +1066,7 @@ export function buildBasketballTicket(
     successRateAchieved,
     availableMatchesCount: scoped.length,
     qualifyingMatchesCount: candidates.length,
-    suggestedLowerRate: !isAutoSurest && !successRateAchieved ? Math.max(45, targetSuccessRate - 10) : null,
+    suggestedLowerRate: !isMaxSuccessMode && !successRateAchieved ? Math.max(45, targetSuccessRate - 10) : null,
     canSwitchToAllGames: scheduleScope !== 'all',
     canLoosenCompetition: Boolean(compFilter && compFilter.length > 0),
     canLowerTargetOdds: !targetAchieved && targetOdds > 1.5,
