@@ -50,7 +50,39 @@ import {
 } from '../utils/scheduleDates';
 import CompetitionMultiSelect from './CompetitionMultiSelect';
 import CorrectScorePanel from './CorrectScorePanel';
-import type { RemixPattern } from '../utils/remixPattern';
+import {
+  formatRemixMarketStyleLabel,
+  type RemixMarketStyle,
+  type RemixPattern,
+} from '../utils/remixPattern';
+
+const FOOTBALL_REMIX_MARKET_OPTIONS: RemixMarketStyle[] = [
+  'HOME_WIN',
+  'AWAY_WIN',
+  'DRAW',
+  'DOUBLE_CHANCE_1X',
+  'DOUBLE_CHANCE_X2',
+  'DOUBLE_CHANCE_12',
+  'EARLY_PAYOUT_1UP',
+  'EARLY_PAYOUT_2UP',
+  'DRAW_NO_BET',
+  'OVER_1_5',
+  'OVER_2_5',
+  'OVER_3_5',
+  'UNDER_2_5',
+  'UNDER_3_5',
+  'UNDER_4_5',
+  'BTTS_YES',
+  'BTTS_NO',
+];
+
+const BASKETBALL_REMIX_MARKET_OPTIONS: RemixMarketStyle[] = [
+  'MONEYLINE_HOME',
+  'MONEYLINE_AWAY',
+  'SPREAD',
+  'TOTAL_OVER',
+  'TOTAL_UNDER',
+];
 
 export type GeneratorMode = 'combined' | 'per-leg' | 'auto-surest' | 'remix' | 'correct-score';
 export type GeneratorSport = 'football' | 'basketball';
@@ -360,10 +392,12 @@ export default function TicketGeneratorSection({
   const [remixFileName, setRemixFileName] = useState<string>('');
   const [remixExtracting, setRemixExtracting] = useState(false);
   const [remixExtractError, setRemixExtractError] = useState<string | null>(null);
+  const [remixExtractErrorCode, setRemixExtractErrorCode] = useState<string | null>(null);
   const [remixExtractNote, setRemixExtractNote] = useState<string | null>(null);
   const [remixDetectedLegs, setRemixDetectedLegs] = useState<string>('');
   const [remixDetectedMarkets, setRemixDetectedMarkets] = useState<string[]>([]);
   const [remixPattern, setRemixPattern] = useState<RemixPattern | null>(null);
+  const [remixMarketToAdd, setRemixMarketToAdd] = useState<RemixMarketStyle>('DOUBLE_CHANCE_1X');
 
   const [matchSnapshots, setMatchSnapshots] = useState<Record<string, MatchSettlementSnapshot>>({});
   const [checkingOutcomes, setCheckingOutcomes] = useState(false);
@@ -564,8 +598,54 @@ export default function TicketGeneratorSection({
     });
     setRemixFileName('');
     setRemixExtractError(null);
+    setRemixExtractErrorCode(null);
     setRemixExtractNote(null);
     setRemixDetectedLegs('');
+    setRemixDetectedMarkets([]);
+    setRemixPattern(null);
+  }, []);
+
+  const remixMarketOptions = isBasketball
+    ? BASKETBALL_REMIX_MARKET_OPTIONS
+    : FOOTBALL_REMIX_MARKET_OPTIONS;
+  const activeRemixMarketToAdd = remixMarketOptions.includes(remixMarketToAdd)
+    ? remixMarketToAdd
+    : remixMarketOptions[0];
+
+  const handleAddManualRemixMarket = useCallback(() => {
+    const styleToAdd = activeRemixMarketToAdd;
+    const label = formatRemixMarketStyleLabel(styleToAdd);
+    setRemixDetectedMarkets((prev) => (prev.includes(label) ? prev : [...prev, label]));
+    setRemixPattern((prev) => {
+      const existingStyles = prev?.allowedMarketStyles ?? [];
+      if (existingStyles.includes(styleToAdd)) return prev;
+      return {
+        legs: prev?.legs ?? [],
+        allowedMarketStyles: [...existingStyles, styleToAdd],
+        originalMatches: prev?.originalMatches ?? [],
+        targetLegCount: prev?.targetLegCount ?? (remixDetectedLegs ? Number(remixDetectedLegs) || null : null),
+      };
+    });
+  }, [activeRemixMarketToAdd, remixDetectedLegs]);
+
+  const handleRemoveManualRemixMarket = useCallback((labelToRemove: string) => {
+    setRemixDetectedMarkets((prev) => prev.filter((item) => item !== labelToRemove));
+    setRemixPattern((prev) => {
+      if (!prev) return null;
+      const nextStyles = prev.allowedMarketStyles.filter(
+        (style) => formatRemixMarketStyleLabel(style) !== labelToRemove
+      );
+      const nextLegs = prev.legs.filter((leg) => leg.marketLabel !== labelToRemove);
+      if (nextStyles.length === 0) return null;
+      return {
+        ...prev,
+        allowedMarketStyles: nextStyles,
+        legs: nextLegs,
+      };
+    });
+  }, []);
+
+  const handleClearManualRemixMarkets = useCallback(() => {
     setRemixDetectedMarkets([]);
     setRemixPattern(null);
   }, []);
@@ -574,10 +654,12 @@ export default function TicketGeneratorSection({
     async (file: File | null | undefined) => {
       if (!file) return;
       if (!file.type || !file.type.startsWith('image/')) {
+        setRemixExtractErrorCode('UNSUPPORTED_IMAGE_FORMAT');
         setRemixExtractError('Please choose a valid image file (PNG, JPG, WebP, or GIF).');
         return;
       }
       if (file.size > 4 * 1024 * 1024) {
+        setRemixExtractErrorCode('PAYLOAD_TOO_LARGE');
         setRemixExtractError('Image is larger than 4 MB. Please pick a smaller screenshot or enter Target Total Odds manually.');
         return;
       }
@@ -595,6 +677,7 @@ export default function TicketGeneratorSection({
       setRemixFileName(file.name);
       setRemixExtracting(true);
       setRemixExtractError(null);
+      setRemixExtractErrorCode(null);
       setRemixExtractNote(null);
       setRemixDetectedMarkets([]);
       setRemixPattern(null);
@@ -615,7 +698,14 @@ export default function TicketGeneratorSection({
 
         const ct = String(res.headers.get('content-type') || '').toLowerCase();
         if (!ct.includes('application/json')) {
-          setRemixExtractError('Slip scanning is temporarily busy—please enter Target Total Odds manually below.');
+          const rawBody = await res.text().catch(() => '');
+          const isHtml = /^\s*</.test(rawBody);
+          setRemixExtractErrorCode(`HTTP_${res.status || 0}_NON_JSON`);
+          setRemixExtractError(
+            isHtml
+              ? `Server returned an unexpected HTML response (HTTP ${res.status}). Check Render deployment logs or enter Target Total Odds and locked markets manually below.`
+              : `Server returned a non-JSON response (HTTP ${res.status}): ${rawBody.slice(0, 140) || 'Empty body'}`
+          );
           return;
         }
         const data = await res.json();
@@ -629,9 +719,18 @@ export default function TicketGeneratorSection({
           setRemixDetectedLegs(String(data.legCount));
         }
 
-        if (!res.ok || !data?.readable || !data?.totalOdds) {
+        if (!res.ok || data?.ok === false || !data?.readable || !data?.totalOdds) {
+          setRemixExtractErrorCode(
+            typeof data?.errorCode === 'string' && data.errorCode.trim()
+              ? data.errorCode.trim()
+              : res.ok
+                ? 'SLIP_UNREADABLE'
+                : `HTTP_${res.status}`
+          );
           setRemixExtractError(
-            data?.error || 'Could not extract odds clearly—please enter Target Total Odds manually below.'
+            data?.errorMessage ||
+              data?.error ||
+              'Could not extract odds clearly—please enter Target Total Odds and locked markets manually below.'
           );
           return;
         }
@@ -643,8 +742,9 @@ export default function TicketGeneratorSection({
           data.note || `Extracted ${Number(data.totalOdds).toFixed(2)}x total odds. Review below and tap Generate Remix Slip.`
         );
       } catch (err: any) {
+        setRemixExtractErrorCode('NETWORK_ERROR');
         setRemixExtractError(
-          err?.message || 'Could not read this slip image—please enter Target Total Odds manually below.'
+          err?.message || 'Could not reach /api/ticket/remix-extract—please enter Target Total Odds and locked markets manually below.'
         );
       } finally {
         setRemixExtracting(false);
@@ -1292,50 +1392,109 @@ export default function TicketGeneratorSection({
               )}
 
               {remixExtractError && (
-                <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 text-[11px] flex items-start gap-2">
+                <div
+                  role="alert"
+                  className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-amber-200 text-[11px] flex items-start gap-2"
+                >
                   <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-400 mt-0.5" />
-                  <span>{remixExtractError}</span>
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-amber-100">Extraction failed</span>
+                      {remixExtractErrorCode && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 font-mono text-[10px] font-bold text-amber-300">
+                          {remixExtractErrorCode}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-amber-200/95 leading-snug break-words">{remixExtractError}</p>
+                  </div>
                 </div>
               )}
 
-              {remixDetectedMarkets.length > 0 && (
-                <div className="space-y-2 pt-1 border-t border-zinc-800/80">
-                  <div className="flex items-center justify-between gap-2 text-[10px]">
-                    <span className="font-bold uppercase tracking-wider text-fuchsia-300">
-                      Locked Slip Markets (exact match only)
-                    </span>
-                    <span className="text-zinc-500">No extras added</span>
-                  </div>
+              <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+                <div className="flex items-center justify-between gap-2 text-[10px]">
+                  <span className="font-bold uppercase tracking-wider text-fuchsia-300">
+                    Locked Slip Markets (exact match only)
+                  </span>
+                  {remixDetectedMarkets.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={handleClearManualRemixMarkets}
+                      className="text-zinc-400 hover:text-rose-300 transition font-semibold"
+                    >
+                      Clear
+                    </button>
+                  ) : (
+                    <span className="text-zinc-500">Optional manual lock</span>
+                  )}
+                </div>
+
+                {remixDetectedMarkets.length > 0 ? (
                   <div className="flex flex-wrap gap-1.5">
                     {remixDetectedMarkets.map((mkt, idx) => (
                       <span
                         key={`${mkt}-${idx}`}
-                        className="px-2 py-0.5 rounded-md bg-fuchsia-500/10 border border-fuchsia-500/35 text-[10px] font-semibold text-fuchsia-200"
+                        className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-md bg-fuchsia-500/10 border border-fuchsia-500/35 text-[10px] font-semibold text-fuchsia-200"
                       >
-                        {mkt}
+                        <span>{mkt}</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveManualRemixMarket(mkt)}
+                          aria-label={`Remove ${mkt}`}
+                          className="w-3.5 h-3.5 rounded hover:bg-fuchsia-500/30 text-fuchsia-300 hover:text-white inline-flex items-center justify-center transition"
+                        >
+                          ×
+                        </button>
                       </span>
                     ))}
                   </div>
-                  {remixPattern && remixPattern.legs.length > 0 && (
-                    <div className="text-[10px] text-zinc-400 space-y-1 pt-0.5">
-                      {remixPattern.legs.slice(0, 6).map((leg, i) => (
-                        <div key={`${leg.marketStyle}-${i}`} className="flex items-center justify-between gap-2 truncate">
-                          <span className="truncate">
-                            {i + 1}. {leg.marketLabel}
-                            {leg.originalMatch ? ` (${leg.originalMatch})` : ''}
-                          </span>
-                          {leg.decimalOdds !== null && (
-                            <span className="font-mono text-zinc-300 shrink-0">{leg.decimalOdds.toFixed(2)}x</span>
-                          )}
-                        </div>
-                      ))}
-                      {remixPattern.legs.length > 6 && (
-                        <div className="text-zinc-500">+{remixPattern.legs.length - 6} more legs locked</div>
-                      )}
-                    </div>
-                  )}
+                ) : (
+                  <p className="text-[10px] text-zinc-500">
+                    No markets locked yet — lock exact markets manually below or upload a slip screenshot.
+                  </p>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={activeRemixMarketToAdd}
+                    onChange={(e) => setRemixMarketToAdd(e.target.value as RemixMarketStyle)}
+                    aria-label="Select locked market style"
+                    className="flex-1 min-w-0 bg-zinc-900 border border-zinc-700/80 rounded-lg px-2 py-1.5 text-[11px] text-zinc-100 focus:outline-none focus:border-fuchsia-500"
+                  >
+                    {remixMarketOptions.map((style) => (
+                      <option key={style} value={style}>
+                        {formatRemixMarketStyleLabel(style)}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleAddManualRemixMarket}
+                    className="px-2.5 py-1.5 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-500/40 text-fuchsia-200 text-[11px] font-semibold transition shrink-0"
+                  >
+                    Add
+                  </button>
                 </div>
-              )}
+
+                {remixPattern && remixPattern.legs.length > 0 && (
+                  <div className="text-[10px] text-zinc-400 space-y-1 pt-0.5">
+                    {remixPattern.legs.slice(0, 6).map((leg, i) => (
+                      <div key={`${leg.marketStyle}-${i}`} className="flex items-center justify-between gap-2 truncate">
+                        <span className="truncate">
+                          {i + 1}. {leg.marketLabel}
+                          {leg.originalMatch ? ` (${leg.originalMatch})` : ''}
+                        </span>
+                        {leg.decimalOdds !== null && (
+                          <span className="font-mono text-zinc-300 shrink-0">{leg.decimalOdds.toFixed(2)}x</span>
+                        )}
+                      </div>
+                    ))}
+                    {remixPattern.legs.length > 6 && (
+                      <div className="text-zinc-500">+{remixPattern.legs.length - 6} more legs locked</div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
