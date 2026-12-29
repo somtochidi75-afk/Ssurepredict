@@ -2779,16 +2779,90 @@ function getExpandedMatchesForTickets(): { match: NormalizedMatch; selections: O
 const MAX_REMIX_IMAGE_BYTES = 4 * 1024 * 1024;
 const ALLOWED_REMIX_IMAGE_MIMES = new Set([
   'image/jpeg',
-  'image/jpg',
   'image/png',
   'image/webp',
-  'image/gif',
-  'image/heic',
-  'image/heif',
 ]);
 
-const REMIX_EXTRACT_MODEL = 'gemini-helium';
+const DEFAULT_REMIX_EXTRACT_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-3.5-flash-lite',
+];
 const REMIX_EXTRACT_TIMEOUT_MS = 20_000;
+
+function getRemixExtractModels(): string[] {
+  const configuredList = process.env.GEMINI_REMIX_MODELS?.trim();
+  if (configuredList) {
+    const parsed = configuredList
+      .split(',')
+      .map((m) => m.trim())
+      .filter(Boolean);
+    if (parsed.length > 0) return Array.from(new Set(parsed));
+  }
+  const singleOverride = process.env.GEMINI_MODEL?.trim();
+  if (singleOverride) {
+    return Array.from(new Set([singleOverride, ...DEFAULT_REMIX_EXTRACT_MODELS]));
+  }
+  return [...DEFAULT_REMIX_EXTRACT_MODELS];
+}
+
+function stripDataUrlPrefix(raw: string): { mimeType: string; base64: string } {
+  const trimmed = String(raw || '').trim();
+  const dataUrlMatch = trimmed.match(/^data:([^;,]+);base64,(.*)$/is);
+  if (dataUrlMatch) {
+    return {
+      mimeType: normalizeImageMime(dataUrlMatch[1]),
+      base64: dataUrlMatch[2].replace(/\s+/g, ''),
+    };
+  }
+  return {
+    mimeType: '',
+    base64: trimmed.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, ''),
+  };
+}
+
+function shouldRetryRemixModel(err: any): boolean {
+  if (err?.message === 'GEMINI_TIMEOUT' || err?.name === 'AbortError') return false;
+  const upstreamStatus = extractUpstreamStatus(err);
+  const lower = redactSensitiveText(err?.message || err?.error?.message || '').toLowerCase();
+
+  // Never retry on auth, quota, or payload size errors
+  if (
+    upstreamStatus === 401 ||
+    upstreamStatus === 403 ||
+    upstreamStatus === 413 ||
+    upstreamStatus === 429 ||
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('invalid api key') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('permission_denied') ||
+    lower.includes('permission denied') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota')
+  ) {
+    return false;
+  }
+
+  return (
+    upstreamStatus === 400 ||
+    upstreamStatus === 404 ||
+    lower.includes('not_found') ||
+    lower.includes('not found') ||
+    lower.includes('no longer available') ||
+    lower.includes('unknown model') ||
+    lower.includes('invalid_argument') ||
+    lower.includes('unsupported')
+  );
+}
+
+function parseJsonResponseText(rawText: string): any {
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  return JSON.parse(cleaned);
+}
 
 function getGeminiServerClient(): { client: GoogleGenAI; keySource: string } | null {
   const candidates: Array<{ name: string; value: string | undefined }> = [
@@ -3035,7 +3109,7 @@ async function readMultipartImageUpload(
 
   return {
     errorCode: 'EMPTY_UPLOAD',
-    error: 'No image file found in upload. Please pick a PNG, JPG, GIF, or WebP slip image.',
+    error: 'No image file found in upload. Please pick a JPEG, PNG, or WebP slip image.',
     status: 400,
   };
 }
@@ -3047,6 +3121,10 @@ const REMIX_CACHE_MAX_ENTRIES = 50;
 app.post('/api/ticket/remix-extract', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   let activeKeySource = 'none';
+  const remixModels = getRemixExtractModels();
+  let activeModel = remixModels[0] || DEFAULT_REMIX_EXTRACT_MODELS[0];
+  const attemptedModels: string[] = [];
+
   const respondError = (
     status: number,
     errorCode: string,
@@ -3085,16 +3163,17 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
         );
       }
 
-      let base64Data = rawInput;
-      const dataUrlMatch = rawInput.match(/^data:([^;]+);base64,(.+)$/s);
-      if (dataUrlMatch) {
-        mimeType = normalizeImageMime(dataUrlMatch[1]);
-        base64Data = dataUrlMatch[2].replace(/\s+/g, '');
-      } else {
-        mimeType = normalizeImageMime(body.mimeType);
-        base64Data = rawInput.replace(/\s+/g, '');
-      }
+      const stripped = stripDataUrlPrefix(rawInput);
+      mimeType = stripped.mimeType || normalizeImageMime(body.mimeType);
+      const base64Data = stripped.base64;
 
+      if (!base64Data) {
+        return respondError(
+          400,
+          'EMPTY_UPLOAD',
+          'Uploaded image data was empty after stripping the data URL prefix. Please upload a JPEG, PNG, or WebP image.'
+        );
+      }
       if (base64Data.length > Math.ceil((MAX_REMIX_IMAGE_BYTES * 4) / 3) + 64) {
         return respondError(
           413,
@@ -3121,14 +3200,16 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
     }
 
     const sniffedMime = detectImageMimeFromBytes(imageBuffer);
-    const finalMime = sniffedMime || mimeType;
+    const finalMime = normalizeImageMime(sniffedMime || mimeType);
     if (!finalMime || !ALLOWED_REMIX_IMAGE_MIMES.has(finalMime)) {
       return respondError(
         400,
         'UNSUPPORTED_IMAGE_FORMAT',
-        `Unsupported image format (${finalMime || 'unknown'}). Please upload a PNG, JPG, GIF, or WebP slip image.`
+        `Unsupported image format (${finalMime || 'unknown'}). Please upload a JPEG, PNG, or WebP slip image.`
       );
     }
+
+    const cleanBase64 = imageBuffer.toString('base64');
 
     // Serve cached extraction immediately for repeated uploads of the same image
     const imageHash = crypto.createHash('sha256').update(imageBuffer).digest('hex');
@@ -3142,7 +3223,7 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
       console.error('[POST /api/ticket/remix-extract] Missing AI API key:', {
         errorCode: 'MISSING_API_KEY',
         status: 503,
-        model: REMIX_EXTRACT_MODEL,
+        models: remixModels,
         checkedEnvVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY'],
       });
       return respondError(
@@ -3155,106 +3236,139 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
     const ai = gemini.client;
 
     const extractionPrompt =
-      'Inspect this sports betting slip screenshot carefully and extract:\n' +
-      '1. The final combined Total Odds (convert American or fractional odds to decimal odds).\n' +
-      '2. The total number of selections/legs visible.\n' +
-      '3. For EVERY visible leg, extract: the match fixture ("Home vs Away"), the exact marketCategory (use exact canonical names like "HOME_WIN", "AWAY_WIN", "DRAW", "DOUBLE_CHANCE_1X", "DOUBLE_CHANCE_X2", "DOUBLE_CHANCE_12", "EARLY_PAYOUT_1UP", "EARLY_PAYOUT_2UP", "DRAW_NO_BET", "OVER_1_5", "OVER_2_5", "OVER_3_5", "UNDER_2_5", "UNDER_3_5", "UNDER_4_5", "BTTS_YES", "BTTS_NO", "HANDICAP", "CORNERS", "CARDS", "MONEYLINE_HOME", "MONEYLINE_AWAY", "SPREAD", "TOTAL_OVER", "TOTAL_UNDER"), the exact selection text shown on the slip, the numeric line if any (e.g., 1.5, 2.5, 3.5), and the individual leg decimalOdds if visible.\n' +
-      'CRITICAL: Do NOT invent markets or legs that are not clearly visible on the slip. Do NOT output "CORNERS", "CARDS", or "HANDICAP" unless literally shown on the slip.';
+      'You are an accurate sports betting slip OCR extractor. Inspect this sports betting slip screenshot carefully and return ONLY valid JSON with this exact shape:\n' +
+      '{\n' +
+      '  "readable": true | false,\n' +
+      '  "totalOdds": number | null,\n' +
+      '  "legCount": integer | null,\n' +
+      '  "legs": [\n' +
+      '    {\n' +
+      '      "match": "Home vs Away",\n' +
+      '      "marketCategory": "HOME_WIN|AWAY_WIN|DRAW|DOUBLE_CHANCE_1X|DOUBLE_CHANCE_X2|DOUBLE_CHANCE_12|EARLY_PAYOUT_1UP|EARLY_PAYOUT_2UP|DRAW_NO_BET|OVER_1_5|OVER_2_5|OVER_3_5|UNDER_2_5|UNDER_3_5|UNDER_4_5|BTTS_YES|BTTS_NO|HANDICAP|CORNERS|CARDS|MONEYLINE_HOME|MONEYLINE_AWAY|SPREAD|TOTAL_OVER|TOTAL_UNDER",\n' +
+      '      "selection": "Exact selection shown on slip",\n' +
+      '      "line": number | null,\n' +
+      '      "decimalOdds": number | null\n' +
+      '    }\n' +
+      '  ],\n' +
+      '  "detectedMarkets": ["..."],\n' +
+      '  "note": "Brief summary"\n' +
+      '}\n' +
+      'Rules:\n' +
+      '1. Convert combined and individual leg odds to decimal format.\n' +
+      '2. Capture the exact market type of every visible leg (distinguish Home Win vs Away Win, 1X vs X2, Over 1.5 vs Over 2.5, BTTS Yes vs BTTS No, Draw No Bet).\n' +
+      '3. Do NOT invent markets or legs not clearly visible on the slip. Do NOT output "CORNERS", "CARDS", or "HANDICAP" unless literally shown on the slip.\n' +
+      '4. If total odds are unreadable or absent, set "readable": false and "totalOdds": null.';
 
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      timeoutId = setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), REMIX_EXTRACT_TIMEOUT_MS);
-    });
+    const deadline = Date.now() + REMIX_EXTRACT_TIMEOUT_MS;
+    let rawText = '';
+    let lastError: any = null;
 
-    let interaction;
-    try {
-      interaction = await Promise.race([
-        ai.interactions.create({
-          model: REMIX_EXTRACT_MODEL,
-          store: false,
-          system_instruction:
-            'You are an accurate sports betting slip OCR extractor. Always return valid JSON matching the schema. Convert combined and individual leg odds to decimal format. Capture the exact market type of every visible leg accurately (distinguish Home Win vs Away Win, 1X vs X2, Over 1.5 vs Over 2.5, BTTS Yes vs BTTS No, Draw No Bet). Never invent markets not visible on the image. If total odds are unreadable or absent, set readable to false and totalOdds to null.',
-          generation_config: { thinking_level: 'low' },
-          input: [
-            {
-              type: 'image',
-              mime_type: finalMime,
-              data: imageBuffer.toString('base64'),
-            },
-            {
-              type: 'text',
-              text: extractionPrompt,
-            },
-          ],
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: {
-              type: 'object',
-              properties: {
-                readable: { type: 'boolean' },
-                totalOdds: { type: ['number', 'null'] },
-                legCount: { type: ['integer', 'null'] },
-                legs: {
-                  type: 'array',
-                  items: {
-                    type: 'object',
-                    properties: {
-                      match: { type: 'string' },
-                      marketCategory: { type: 'string' },
-                      selection: { type: 'string' },
-                      line: { type: ['number', 'null'] },
-                      decimalOdds: { type: ['number', 'null'] },
+    for (let i = 0; i < remixModels.length; i++) {
+      const candidateModel = remixModels[i];
+      activeModel = candidateModel;
+      attemptedModels.push(candidateModel);
+
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        lastError = new Error('GEMINI_TIMEOUT');
+        break;
+      }
+
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), remainingMs);
+      });
+
+      try {
+        const result = await Promise.race([
+          ai.models.generateContent({
+            model: candidateModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: finalMime,
+                      data: cleanBase64,
                     },
-                    required: ['match', 'marketCategory', 'selection', 'line', 'decimalOdds'],
                   },
-                },
-                detectedMarkets: {
-                  type: 'array',
-                  items: { type: 'string' },
-                },
-                note: { type: 'string' },
+                  {
+                    text: extractionPrompt,
+                  },
+                ],
               },
-              required: ['readable', 'totalOdds', 'legCount', 'legs', 'detectedMarkets', 'note'],
+            ],
+            config: {
+              responseMimeType: 'application/json',
             },
-          },
-        }),
-        timeoutPromise,
-      ]);
-    } finally {
-      if (timeoutId) clearTimeout(timeoutId);
+          }),
+          timeoutPromise,
+        ]);
+
+        const fallbackParts = result?.candidates?.[0]?.content?.parts;
+        const joinedPartText = Array.isArray(fallbackParts)
+          ? fallbackParts
+              .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+              .join('')
+              .trim()
+          : '';
+        rawText = (result?.text?.trim() || joinedPartText || '').trim();
+        lastError = null;
+        break;
+      } catch (modelErr: any) {
+        lastError = modelErr;
+        const hasFallback = i < remixModels.length - 1;
+        if (hasFallback && shouldRetryRemixModel(modelErr)) {
+          console.warn('[POST /api/ticket/remix-extract] Retrying with fallback model:', {
+            failedModel: candidateModel,
+            nextModel: remixModels[i + 1],
+            status: extractUpstreamStatus(modelErr),
+            message: redactSensitiveText(modelErr?.message || modelErr),
+          });
+          continue;
+        }
+        throw modelErr;
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
     }
 
-    const rawText = interaction.output_text?.trim() || '';
+    if (lastError) {
+      throw lastError;
+    }
+
     if (!rawText) {
       console.error('[POST /api/ticket/remix-extract] Empty model output:', {
         errorCode: 'EMPTY_MODEL_OUTPUT',
         status: 422,
-        model: REMIX_EXTRACT_MODEL,
+        model: activeModel,
+        attemptedModels,
         keySource: activeKeySource,
       });
       return respondError(
         422,
         'EMPTY_MODEL_OUTPUT',
-        `Model "${REMIX_EXTRACT_MODEL}" returned no text for this image. Please upload a clearer slip screenshot or enter Target Total Odds manually below.`
+        `Model "${activeModel}" returned no text for this image. Please upload a clearer slip screenshot or enter Target Total Odds manually below.`
       );
     }
 
     let parsedJson: any;
     try {
-      parsedJson = JSON.parse(rawText);
+      parsedJson = parseJsonResponseText(rawText);
     } catch (parseErr: any) {
       console.error('[POST /api/ticket/remix-extract] Invalid JSON from model:', {
         errorCode: 'INVALID_MODEL_JSON',
         status: 422,
-        model: REMIX_EXTRACT_MODEL,
+        model: activeModel,
+        attemptedModels,
         keySource: activeKeySource,
         message: parseErr?.message,
       });
       return respondError(
         422,
         'INVALID_MODEL_JSON',
-        `Model "${REMIX_EXTRACT_MODEL}" returned invalid JSON while reading this image. Please retry or enter Target Total Odds manually below.`
+        `Model "${activeModel}" returned invalid JSON while reading this image. Please retry or enter Target Total Odds manually below.`
       );
     }
 
@@ -3385,12 +3499,13 @@ app.post('/api/ticket/remix-extract', async (req, res) => {
 
     return res.status(200).json(responsePayload);
   } catch (err: any) {
-    const classified = classifyRemixExtractError(err, REMIX_EXTRACT_MODEL);
+    const classified = classifyRemixExtractError(err, activeModel);
     console.error('[POST /api/ticket/remix-extract] Extraction failed:', {
       errorCode: classified.errorCode,
       status: classified.status,
       upstreamStatus: classified.upstreamStatus,
-      model: REMIX_EXTRACT_MODEL,
+      model: activeModel,
+      attemptedModels,
       keySource: activeKeySource,
       code: err?.code,
       name: err?.name,
