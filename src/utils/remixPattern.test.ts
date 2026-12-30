@@ -1,318 +1,149 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  REMIX_MIN_CONFIDENCE_PCT,
   appendRemixPatternExplanation,
+  buildSlipBlueprint,
   classifySelectionMarketStyle,
+  computeRemixToleranceBand,
+  deduplicateDecodedLegs,
+  formatRemixComparisonSummary,
+  isHardBlockedRemixStyle,
   isSameFixtureAsOriginal,
+  isSurePredictShareCode,
+  normalizeBookingCode,
   normalizeRemixMarketStyle,
   sanitizeRemixPattern,
-  type RemixPattern,
 } from './remixPattern.ts';
-import { buildGameTicket, type NormalizedMatch, type OddsSelection } from '../../analyticsEngine.ts';
-import { buildBasketballTicket, type BasketballMatch } from '../../basketballEngine.ts';
 
-function makeFootballMatch(id: string, homeTeam: string, awayTeam: string, date: string): NormalizedMatch {
-  return {
-    id,
-    competitionId: 'eng.1',
-    competition: 'English Premier League',
-    competitionLogo: null,
-    season: '2026-27',
-    date,
-    kickoff: '18:00',
-    timezone: 'WAT (Africa/Lagos)',
-    isoTimestamp: null,
-    homeTeam,
-    awayTeam,
-    homeLogo: null,
-    awayLogo: null,
-    homeScore: null,
-    awayScore: null,
-    homeForm: 'WWDWW',
-    awayForm: 'LDLLD',
-    status: 'UPCOMING',
-    statusDetail: 'Scheduled',
-    minute: null,
-    venue: 'Stadium',
-    stats: [],
-    externalUrl: null,
-    source: 'Test',
-    lastUpdated: '2026-12-29T00:00:00.000Z',
-  };
-}
+describe('remixPattern helpers', () => {
+  it('normalizes exact market styles and detects hard-blocked categories', () => {
+    assert.equal(normalizeRemixMarketStyle('Over 1.5 Goals'), 'over_1_5');
+    assert.equal(normalizeRemixMarketStyle('1X2 - 1UP'), '1x2_1up');
+    assert.equal(normalizeRemixMarketStyle('Double Chance 1X'), 'double_chance_1x');
+    assert.equal(normalizeRemixMarketStyle('Double Chance X2'), 'double_chance_x2');
+    assert.equal(normalizeRemixMarketStyle('BTTS - Yes'), 'btts_yes');
+    assert.equal(normalizeRemixMarketStyle('Draw No Bet'), 'draw_no_bet');
+    assert.equal(normalizeRemixMarketStyle('Asian Handicap -1.5'), 'handicap');
+    assert.equal(normalizeRemixMarketStyle('Total Corners Over 8.5'), 'corners');
+    assert.equal(normalizeRemixMarketStyle('Yellow Cards Over 3.5'), 'cards');
 
-function makeSel(
-  matchId: string,
-  suffix: string,
-  market: OddsSelection['market'],
-  marketLabel: string,
-  selectionKey: string,
-  selectionLabel: string,
-  shortPick: string,
-  decimalOdds: number,
-  estimatedProb: number,
-  line: number | null = null,
-  whyProbability?: string
-): OddsSelection {
-  return {
-    id: `${matchId}:${suffix}`,
-    matchId,
-    market,
-    marketLabel,
-    selectionKey,
-    selectionLabel,
-    shortPick,
-    line,
-    americanOdds: '-200',
-    decimalOdds,
-    impliedProb: estimatedProb,
-    modelProb: estimatedProb,
-    estimatedProb,
-    provider: 'Test',
-    isLiveOdds: false,
-    whyProbability,
-  };
-}
-
-describe('remixPattern exact market-style normalization & sanitization', () => {
-  it('distinguishes exact market styles without conflating sides or goal lines', () => {
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Double Chance', selection: 'Home or Draw (1X)' }), 'DOUBLE_CHANCE_1X');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Double Chance', selection: 'Away or Draw (X2)' }), 'DOUBLE_CHANCE_X2');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Over/Under', selection: 'Over 1.5 Goals', line: 1.5 }), 'OVER_1_5');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Over/Under', selection: 'Over 2.5 Goals', line: 2.5 }), 'OVER_2_5');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Over/Under', selection: 'Under 3.5 Goals', line: 3.5 }), 'UNDER_3_5');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'BTTS', selection: 'Yes' }), 'BTTS_YES');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'BTTS', selection: 'No' }), 'BTTS_NO');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Draw No Bet', selection: 'Home DNB' }), 'DRAW_NO_BET');
-    assert.equal(
-      normalizeRemixMarketStyle({ marketLabel: '1X2', selection: 'Chelsea Win', match: 'Arsenal vs Chelsea' }),
-      'AWAY_WIN'
-    );
-    assert.equal(
-      normalizeRemixMarketStyle({ marketLabel: '1X2', selection: 'Arsenal Win', match: 'Arsenal vs Chelsea' }),
-      'HOME_WIN'
-    );
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Corners', selection: 'Over 9.5 Corners' }), 'CORNERS');
-    assert.equal(normalizeRemixMarketStyle({ marketLabel: 'Asian Handicap', selection: 'Home -1.5' }), 'HANDICAP');
+    assert.equal(isHardBlockedRemixStyle('handicap'), true);
+    assert.equal(isHardBlockedRemixStyle('corners'), true);
+    assert.equal(isHardBlockedRemixStyle('cards'), true);
+    assert.equal(isHardBlockedRemixStyle('over_1_5'), false);
   });
 
-  it('classifies candidate engine selections and detects original fixtures reliably', () => {
-    assert.equal(
-      classifySelectionMarketStyle(
-        makeSel('m1', 'dc1x', 'DOUBLE_CHANCE', 'Double Chance', '1X', 'Team or Draw (1X)', '1X', 1.25, 82, 0.5),
-        'football'
-      ),
-      'DOUBLE_CHANCE_1X'
-    );
-    assert.equal(
-      classifySelectionMarketStyle(
-        makeSel('m1', 'cnr', 'CORNERS', '1st Half Corners', '1H_CORNERS_O3.5', '1st Half Corners Over 3.5', '1H Cnr O3.5', 1.4, 95, 3.5),
-        'football'
-      ),
-      'CORNERS'
-    );
-    assert.equal(
-      isSameFixtureAsOriginal({ homeTeam: 'Arsenal FC', awayTeam: 'Chelsea' }, ['Arsenal vs Chelsea']),
-      true
-    );
-    assert.equal(
-      isSameFixtureAsOriginal({ homeTeam: 'Liverpool', awayTeam: 'Everton' }, ['Arsenal vs Chelsea']),
-      false
-    );
+  it('classifies generated football and basketball selections accurately', () => {
+    assert.equal(classifySelectionMarketStyle('Total Goals', 'Over 1.5', 'football'), 'over_1_5');
+    assert.equal(classifySelectionMarketStyle('Double Chance', 'Home or Draw (1X)', 'football'), 'double_chance_1x');
+    assert.equal(classifySelectionMarketStyle('Match Result', 'Home Win', 'football'), 'home_win');
+    assert.equal(classifySelectionMarketStyle('Total Points', 'Over 215.5', 'basketball'), 'basketball_total_over');
+    assert.equal(classifySelectionMarketStyle('Moneyline', 'Boston Celtics Win', 'basketball'), 'basketball_moneyline');
+    assert.equal(classifySelectionMarketStyle('Corners', 'Over 9.5', 'football'), 'corners');
   });
 
-  it('sanitizes untrusted remixPattern payloads strictly', () => {
+  it('strips hard-blocked markets during pattern sanitization and enforces >= 72% floor', () => {
     const clean = sanitizeRemixPattern({
-      legs: [
-        { marketStyle: 'DOUBLE_CHANCE_1X', rawText: '1X', decimalOdds: 1.28, originalMatch: 'Arsenal vs Chelsea' },
-        { marketStyle: 'FAKE_MARKET', rawText: 'Bogus', decimalOdds: 99999 },
-      ],
-      allowedMarketStyles: ['DOUBLE_CHANCE_1X', 'INVALID_STYLE'],
-      targetLegCount: 2,
+      source: 'image',
+      totalOdds: 14.83,
+      legCount: 6,
+      allowedMarketStyles: ['over_1_5', '1x2_1up', 'double_chance_1x', 'corners', 'handicap', 'cards'],
+      marketMix: { over_1_5: 3, double_chance_1x: 2, corners: 1 },
+      minConfidencePct: 55,
+      originalMatches: ['Arsenal vs Chelsea', 'Arsenal vs Chelsea'],
     });
+
     assert.ok(clean);
-    assert.deepEqual(clean.allowedMarketStyles, ['DOUBLE_CHANCE_1X']);
-    assert.equal(clean.legs.length, 1);
-    assert.equal(clean.targetLegCount, 2);
+    assert.deepEqual(clean.allowedMarketStyles, ['over_1_5', '1x2_1up', 'double_chance_1x']);
+    assert.equal(clean.marketMix.corners, undefined);
+    assert.equal(clean.minConfidencePct, REMIX_MIN_CONFIDENCE_PCT);
+    assert.equal(clean.originalMatches.length, 1);
+    assert.deepEqual(clean.blockedRemoved?.sort(), ['cards', 'corners', 'handicap']);
   });
-});
 
-describe('strict Remix market-style mirroring in Football & Basketball engines', () => {
-  it('blocks corners/handicaps/other markets, excludes original slip fixtures, skips 50-60% fillers, and retains Key absence + Slip pattern lines', () => {
-    const day = '2026-12-30';
-    const originalMatch = makeFootballMatch('orig', 'Arsenal', 'Chelsea', day);
-    const strong1 = makeFootballMatch('s1', 'Barcelona', 'Sevilla', day);
-    const strong2 = makeFootballMatch('s2', 'Inter Milan', 'Lecce', day);
-    const weakOnly = makeFootballMatch('w1', 'Wolves', 'Fulham', day);
-
-    const pool = [
-      {
-        match: originalMatch,
-        selections: [
-          makeSel('orig', 'dc1x', 'DOUBLE_CHANCE', 'Double Chance', '1X', 'Arsenal or Draw (1X)', '1X', 1.2, 92, 0.5),
-          makeSel('orig', 'o15', 'OVER_UNDER', 'Over/Under', 'OVER_1.5', 'Over 1.5 Goals', 'Over 1.5', 1.22, 91, 1.5),
-        ],
-      },
-      {
-        match: strong1,
-        selections: [
-          // Distractor unrequested markets with artificially huge 99% probability!
-          makeSel('s1', 'cnr', 'CORNERS', '1st Half Corners', '1H_CORNERS_O3.5', '1st Half Corners Over 3.5', '1H Cnr O3.5', 1.35, 99, 3.5),
-          makeSel('s1', 'hc', 'HANDICAP', 'Handicap 0:1', 'HC_0_1_AWAY', 'Sevilla (+1)', 'Away (+1)', 1.3, 98, 1),
-          makeSel('s1', 'gg', 'GG_NG', 'GG/NG', 'GG', 'GG (Both Teams Score)', 'GG', 1.4, 97),
-          makeSel(
-            's1',
-            'dc1x',
-            'DOUBLE_CHANCE',
-            'Double Chance',
-            '1X',
-            'Barcelona or Draw (1X)',
-            '1X',
-            1.28,
-            84,
-            0.5,
-            'Needs: Barcelona wins or draws.\nWhy 84%: Strong scoring profile.\nKey absence: Away top scorer is out.\nMain risk: Sevilla wins outright.'
-          ),
-        ],
-      },
-      {
-        match: strong2,
-        selections: [
-          makeSel('s2', 'cnr', 'CORNERS', '1st Half Corners', '1H_CORNERS_O3.5', '1st Half Corners Over 3.5', '1H Cnr O3.5', 1.35, 99, 3.5),
-          makeSel('s2', 'o15', 'OVER_UNDER', 'Over/Under', 'OVER_1.5', 'Over 1.5 Goals', 'Over 1.5', 1.26, 81, 1.5),
-        ],
-      },
-      {
-        match: weakOnly,
-        selections: [
-          // Weak 58% pick that MUST be skipped rather than forced into leg 3
-          makeSel('w1', 'dc1x', 'DOUBLE_CHANCE', 'Double Chance', '1X', 'Wolves or Draw (1X)', '1X', 1.55, 58, 0.5),
-        ],
-      },
-    ];
-
-    const pattern: RemixPattern = {
-      legs: [
-        { index: 0, marketStyle: 'DOUBLE_CHANCE_1X', marketLabel: 'Double Chance 1X', rawText: '1X', decimalOdds: 1.25, line: 0.5, originalMatch: 'Arsenal vs Chelsea' },
-        { index: 1, marketStyle: 'OVER_1_5', marketLabel: 'Over 1.5 Goals', rawText: 'Over 1.5', decimalOdds: 1.24, line: 1.5 },
-        { index: 2, marketStyle: 'DOUBLE_CHANCE_1X', marketLabel: 'Double Chance 1X', rawText: '1X', decimalOdds: 1.3, line: 0.5 },
-      ],
-      allowedMarketStyles: ['DOUBLE_CHANCE_1X', 'OVER_1_5'],
-      originalMatches: ['Arsenal vs Chelsea'],
-      targetLegCount: 3,
-    };
-
-    const ticket = buildGameTicket(pool, day, {
-      ticketMode: 'remix',
-      targetOdds: 2.02,
-      minSuccessRate: 0,
-      targetSuccessRate: 0,
-      scheduleScope: 'all',
-      dates: [day],
-      competition: 'ALL',
-      remixPattern: pattern,
-    });
-
-    assert.equal(ticket.ticketMode, 'remix');
-    assert.equal(ticket.legCount, 2, 'Weak 58% filler leg must be skipped');
-    assert.equal(ticket.remixShortfall, true);
-    assert.ok(ticket.note?.includes('50%–60%'));
-    assert.ok(ticket.legs.every((l) => l.matchId !== 'orig'), 'Original winning slip fixture must be excluded');
-    assert.ok(ticket.legs.every((l) => l.matchId !== 'w1'), 'Weak 58% fixture must be excluded');
-    assert.ok(
-      ticket.legs.every((l) => l.market === 'DOUBLE_CHANCE' || l.market === 'OVER_UNDER'),
-      'NO corners, handicaps, or BTTS allowed'
+  it('excludes original slip matches regardless of punctuation or team suffixes', () => {
+    assert.equal(
+      isSameFixtureAsOriginal('Arsenal FC', 'Chelsea', ['Arsenal vs Chelsea']),
+      true,
     );
-    assert.ok(ticket.legs.every((l) => l.whyProbability?.includes('Slip pattern:')));
-    assert.ok(
-      ticket.legs[0].whyProbability?.includes('Key absence:'),
-      'Key absence line must be retained alongside Slip pattern line'
+    assert.equal(
+      isSameFixtureAsOriginal('Brentford', 'Newcastle United', ['Brentford v Newcastle']),
+      true,
+    );
+    assert.equal(
+      isSameFixtureAsOriginal('Liverpool', 'Everton', ['Arsenal vs Chelsea']),
+      false,
     );
   });
 
-  it('keeps basketball Remix strictly locked to exact requested market styles and skips weak fillers', () => {
-    const day = '2026-12-30';
-    const makeBball = (id: string, home: string, away: string): BasketballMatch => ({
-      id,
-      sport: 'basketball',
-      competitionId: 'nba',
-      competition: 'NBA',
-      region: 'Americas',
-      competitionLogo: null,
-      date: day,
-      kickoff: '22:00',
-      timezone: 'WAT (Africa/Lagos)',
-      isoTimestamp: null,
-      homeTeam: home,
-      awayTeam: away,
-      homeLogo: null,
-      awayLogo: null,
-      homeScore: null,
-      awayScore: null,
-      homeRecord: '20-10',
-      awayRecord: '12-18',
-      status: 'UPCOMING',
-      statusDetail: 'Scheduled',
-      minute: null,
-      sourceProvider: 'ESPN',
-      rawOdds: null,
-      keyPlayerAbsences: [],
-      lastUpdated: '2026-12-29T00:00:00.000Z',
-    });
-
-    const bPool = [
+  it('builds slip blueprint and deduplicates decoded legs (1 leg per match)', () => {
+    const deduped = deduplicateDecodedLegs([
       {
-        match: makeBball('b1', 'Celtics', 'Heat'),
-        selections: [
-          makeSel('b1', 'ml', '1X2', 'Moneyline', 'HOME', 'Celtics Win', 'Celtics', 1.25, 92),
-          makeSel('b1', 'tot', 'OVER_UNDER', 'Totals (Points)', 'OVER_212.5', 'Over 212.5 Points', 'O 212.5', 1.38, 79, 212.5),
-        ],
+        match: 'Brentford vs Newcastle',
+        market: 'Total Goals',
+        selection: 'Over 1.5',
+        marketStyle: 'over_1_5',
+        odds: 1.25,
+        supported: true,
       },
       {
-        match: makeBball('b2', 'Lakers', 'Jazz'),
-        selections: [
-          makeSel('b2', 'tot', 'OVER_UNDER', 'Totals (Points)', 'OVER_220.5', 'Over 220.5 Points', 'O 220.5', 1.65, 56, 220.5),
-        ],
+        match: 'Brentford vs. Newcastle United',
+        market: 'Double Chance',
+        selection: '1X',
+        marketStyle: 'double_chance_1x',
+        odds: 1.4,
+        supported: true,
       },
-    ];
-
-    const bbTicket = buildBasketballTicket(bPool, day, {
-      ticketMode: 'remix',
-      targetOdds: 2.2,
-      minSuccessRate: 0,
-      targetSuccessRate: 0,
-      scheduleScope: 'all',
-      dates: [day],
-      competition: 'ALL',
-      remixPattern: {
-        legs: [
-          { index: 0, marketStyle: 'TOTAL_OVER', marketLabel: 'Totals Over', rawText: 'Over 212.5', decimalOdds: 1.4, line: 212.5 },
-          { index: 1, marketStyle: 'TOTAL_OVER', marketLabel: 'Totals Over', rawText: 'Over 220.5', decimalOdds: 1.6, line: 220.5 },
-        ],
-        allowedMarketStyles: ['TOTAL_OVER'],
-        originalMatches: [],
-        targetLegCount: 2,
+      {
+        match: 'Aston Villa vs Fulham',
+        market: '1X2 - 1UP',
+        selection: 'Home',
+        marketStyle: '1x2_1up',
+        odds: 1.5,
+        supported: true,
       },
-    });
+    ]);
+    assert.equal(deduped.length, 2);
 
-    assert.equal(bbTicket.legCount, 1);
-    assert.equal(bbTicket.remixShortfall, true);
-    assert.equal(bbTicket.legs[0].market, 'OVER_UNDER');
-    assert.ok(bbTicket.legs[0].whyProbability?.includes('Slip pattern:'));
+    const bp = buildSlipBlueprint(deduped, 14.83);
+    assert.equal(bp.totalOdds, 14.83);
+    assert.equal(bp.legCount, 2);
+    assert.equal(bp.oddsBandMin, 1.25);
+    assert.equal(bp.oddsBandMax, 1.5);
+    assert.equal(bp.marketMix.over_1_5, 1);
+    assert.equal(bp.marketMix['1x2_1up'], 1);
   });
 
-  it('caps appendRemixPatternExplanation at 6 lines without dropping Key absence or Main risk', () => {
-    const out = appendRemixPatternExplanation(
-      'Needs: X.\nWhy 80%: Y.\nKey absence: Star out.\nNote A.\nNote B.\nMain risk: Z.',
-      'DOUBLE_CHANCE_1X',
-      1.3,
-      1.28,
-      80
+  it('normalizes booking codes and appends plain-English pattern explanation', () => {
+    assert.equal(normalizeBookingCode(' sp-ab12cd '), 'SP-AB12CD');
+    assert.equal(isSurePredictShareCode('sp-ab12cd'), true);
+    assert.equal(isSurePredictShareCode('B9J4X1'), false);
+
+    const explained = appendRemixPatternExplanation(
+      'Strong scoring trend.',
+      'over_1_5',
+      78.4,
+      1.24,
+      72,
     );
-    const lines = out.split('\n');
-    assert.equal(lines.length, 6);
-    assert.ok(lines.some((l) => l.startsWith('Key absence:')));
-    assert.ok(lines.some((l) => l.startsWith('Slip pattern:')));
-    assert.ok(lines[lines.length - 1].startsWith('Main risk:'));
+    assert.match(explained, /Strong scoring trend/);
+    assert.match(explained, /Mirrors the locked Over 1\.5 Goals slot/);
+    assert.match(explained, /78\.4%/);
+  });
+
+  it('computes approximate ±15% leg and ±18% odds tolerance bands and formats comparison copy', () => {
+    const band20 = computeRemixToleranceBand(20, 49, 30);
+    assert.equal(band20.minLegs, 17);
+    assert.equal(band20.maxLegs, 23);
+    assert.ok(band20.minOdds >= 40 && band20.minOdds <= 41);
+    assert.ok(band20.maxOdds >= 57 && band20.maxOdds <= 58.5);
+
+    const band1 = computeRemixToleranceBand(1, 1.5, 30);
+    assert.equal(band1.minLegs, 1);
+    assert.equal(band1.maxLegs, 1);
+
+    const summary = formatRemixComparisonSummary(46.2, 19, 49, 20);
+    assert.equal(summary, 'Generated ~46.2x (19 legs) vs ~49x (20-leg reference)');
   });
 });

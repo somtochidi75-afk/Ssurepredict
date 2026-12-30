@@ -193,5 +193,28 @@ service cloud.firestore {
         resource.data.userId == request.auth.uid || isAdmin()
       );
     }
+
+    // SurePredict Share Codes (SP-XXXX) — exact-code lookup only, no enumeration
+    match /share_codes/{code} {
+      allow get: if isValidId(code) && code.matches('^SP-[A-Z0-9]{4,12}$');
+      allow list: if false;
+      allow create: if isValidId(code) &&
+        code.matches('^SP-[A-Z0-9]{4,12}$') &&
+        isSignedIn() &&
+        incoming().keys().hasAll(['code', 'createdByUid', 'sport', 'actualCombinedOdds', 'legCount', 'legs', 'createdAt']) &&
+        incoming().keys().hasOnly(['code', 'createdByUid', 'sport', 'ticketMode', 'modeLabel', 'actualCombinedOdds', 'legCount', 'allowedMarketStyles', 'legs', 'createdAt']) &&
+        incoming().code == code &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().sport is string && (incoming().sport == 'football' || incoming().sport == 'basketball') &&
+        incoming().actualCombinedOdds is number && incoming().actualCombinedOdds >= 1 && incoming().actualCombinedOdds <= 10000 &&
+        incoming().legCount is number && incoming().legCount >= 1 && incoming().legCount <= 30 &&
+        incoming().legs is list && incoming().legs.size() >= 1 && incoming().legs.size() <= 30 &&
+        (!('allowedMarketStyles' in incoming()) || (incoming().allowedMarketStyles is list && incoming().allowedMarketStyles.size() <= 25)) &&
+        incoming().createdAt is string && incoming().createdAt.size() <= 64;
+      allow update: if false;
+      allow delete: if isValidId(code) && isSignedIn() && (
+        resource.data.createdByUid == request.auth.uid || isAdmin()
+      );
+    }
   }
 }

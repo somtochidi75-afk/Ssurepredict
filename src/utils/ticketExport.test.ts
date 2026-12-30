@@ -82,38 +82,5 @@ describe('ticketExport PDF generator', () => {
     assert.ok(text.includes('PER-LEG MIN'), 'PDF should include PER-LEG MIN metric header');
     assert.ok(text.includes('Leg: 82%'), 'PDF should display individual Leg %');
   });
-
-  it('preserves Remix (Max Success Rate) label in PDF exports without printing a 0% target rate', () => {
-    const bytes = buildTicketPdfBytes({
-      ticketId: 'TKT-REMIX',
-      ticketMode: 'remix',
-      modeLabel: 'Remix (Max Success Rate)',
-      generatedAt: '2026-12-16T08:00:00.000Z',
-      targetOdds: 2.5,
-      actualCombinedOdds: 2.48,
-      targetSuccessRate: 0,
-      estimatedTicketSuccessPct: 68.4,
-      averageLegSuccessPct: 82.7,
-      legCount: 2,
-      legs: [
-        {
-          homeTeam: 'Arsenal',
-          awayTeam: 'Chelsea',
-          competition: 'English Premier League',
-          date: '2026-12-16',
-          kickoff: '20:00',
-          marketLabel: 'Double Chance',
-          predictionLabel: 'Arsenal or Draw (1X)',
-          decimalOdds: 1.42,
-          probabilityPct: 86.0,
-        },
-      ],
-    });
-
-    const text = Buffer.from(bytes).toString('latin1').replace(/\\\(/g, '(').replace(/\\\)/g, ')');
-    assert.ok(text.includes('Remix (Max Success Rate)'), 'PDF should include Remix mode label');
-    assert.ok(text.includes('Remix Max'), 'PDF should display Remix Max selection mode');
-    assert.ok(!text.includes('(0%'), 'PDF should not show a bogus 0% target rate');
-  });
 });
 

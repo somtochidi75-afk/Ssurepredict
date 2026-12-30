@@ -910,6 +910,89 @@ export async function deleteAllUserTickets(userId: string): Promise<number> {
   }
 }
 
+// Create a SurePredict share code (SP-XXXX) in Firestore for exact-code lookup
+export async function createShareCodeForTicket(
+  ticket: any,
+  userId: string,
+  sport: 'football' | 'basketball' = 'football',
+): Promise<string> {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 6; i++) {
+    suffix += alphabet[Math.floor(Math.random() * alphabet.length)];
+  }
+  const code = `SP-${suffix}`;
+  const path = `share_codes/${code}`;
+  try {
+    const rawLegs = Array.isArray(ticket?.legs) ? ticket.legs.slice(0, 30) : [];
+    const safeLegs = rawLegs.map((leg: any) => ({
+      match: `${leg.homeTeam || ''} vs ${leg.awayTeam || ''}`.trim().slice(0, 120),
+      homeTeam: String(leg.homeTeam || '').slice(0, 60),
+      awayTeam: String(leg.awayTeam || '').slice(0, 60),
+      competition: String(leg.competition || '').slice(0, 80),
+      market: String(leg.marketLabel || leg.market || '').slice(0, 60),
+      selection: String(leg.predictionLabel || leg.shortPick || '').slice(0, 80),
+      odds: Number.isFinite(Number(leg.decimalOdds)) ? Number(Number(leg.decimalOdds).toFixed(2)) : null,
+      mirroredMarketStyle: leg.mirroredMarketStyle ? String(leg.mirroredMarketStyle).slice(0, 40) : null,
+    }));
+    const allowedMarketStyles = Array.isArray(ticket?.mirroredMarketStyles)
+      ? ticket.mirroredMarketStyles.slice(0, 25).map((s: any) => String(s).slice(0, 40))
+      : [];
+    const combinedOdds = Math.max(1, Math.min(10000, Number(ticket?.actualCombinedOdds) || 1));
+
+    await setDoc(doc(db, 'share_codes', code), {
+      code,
+      createdByUid: userId,
+      sport: sport === 'basketball' ? 'basketball' : 'football',
+      ticketMode: String(ticket?.ticketMode || 'combined').slice(0, 32),
+      modeLabel: String(ticket?.modeLabel || 'SurePredict Slip').slice(0, 80),
+      actualCombinedOdds: Number(combinedOdds.toFixed(2)),
+      legCount: safeLegs.length,
+      allowedMarketStyles,
+      legs: safeLegs,
+      createdAt: new Date().toISOString(),
+    });
+    return code;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+// Look up a SurePredict share code (SP-XXXX) — omits createdByUid from returned object
+export async function lookupShareCode(rawCode: string): Promise<{
+  code: string;
+  sport: 'football' | 'basketball';
+  ticketMode: string;
+  modeLabel: string;
+  actualCombinedOdds: number;
+  legCount: number;
+  allowedMarketStyles: string[];
+  legs: any[];
+  createdAt: string;
+} | null> {
+  const code = String(rawCode || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').trim();
+  if (!/^SP-[A-Z0-9]{4,12}$/.test(code)) return null;
+  const path = `share_codes/${code}`;
+  try {
+    const snap = await getDoc(doc(db, 'share_codes', code));
+    if (!snap.exists()) return null;
+    const data = snap.data() as any;
+    return {
+      code: String(data.code || code),
+      sport: data.sport === 'basketball' ? 'basketball' : 'football',
+      ticketMode: String(data.ticketMode || 'combined'),
+      modeLabel: String(data.modeLabel || 'SurePredict Slip'),
+      actualCombinedOdds: Number(data.actualCombinedOdds) || 1,
+      legCount: Number(data.legCount) || (Array.isArray(data.legs) ? data.legs.length : 0),
+      allowedMarketStyles: Array.isArray(data.allowedMarketStyles) ? data.allowedMarketStyles : [],
+      legs: Array.isArray(data.legs) ? data.legs : [],
+      createdAt: String(data.createdAt || ''),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
 export {
   signInWithPopup,
   signInWithRedirect,

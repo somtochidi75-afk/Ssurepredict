@@ -4,18 +4,6 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
-  appendRemixPatternExplanation,
-  classifySelectionMarketStyle,
-  formatRemixMarketStyleLabel,
-  getRemixConfidenceFloor,
-  isSameFixtureAsOriginal,
-  normalizeRemixMarketStyle,
-  sanitizeRemixPattern,
-  type RemixLegTemplate,
-  type RemixMarketStyle,
-  type RemixPattern,
-} from './src/utils/remixPattern.ts';
-import {
   buildAnalyticsIndex,
   buildCorrectScorePrediction,
   buildGameTicket,
@@ -71,6 +59,24 @@ import {
 } from './basketballEngine.ts';
 import { GoogleGenAI } from '@google/genai';
 import {
+  REMIX_MIN_CONFIDENCE_PCT,
+  appendRemixPatternExplanation,
+  buildSlipBlueprint,
+  classifySelectionMarketStyle,
+  deduplicateDecodedLegs,
+  formatRemixMarketStyleLabel,
+  getRemixConfidenceFloor,
+  isHardBlockedRemixStyle,
+  isSameFixtureAsOriginal,
+  normalizeBookingCode,
+  normalizeRemixMarketStyle,
+  sanitizeRemixPattern,
+  type DecodedBookingSelection,
+  type RemixMarketStyle,
+  type RemixPattern,
+  type SupportedBookingSportsbook,
+} from './src/utils/remixPattern.ts';
+import {
   enrichEspnBasketballMatchSummary,
   syncBasketballMatches,
   type BasketballDatabase,
@@ -79,40 +85,8 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const app = express();
-const defaultJsonParser = express.json({ limit: '512kb' });
-const remixJsonParser = express.json({ limit: '6mb' });
-app.use((req, res, next) => {
-  if (req.path === '/api/ticket/remix-extract') {
-    const ct = String(req.headers['content-type'] || '').toLowerCase();
-    if (ct.includes('application/json')) {
-      return remixJsonParser(req, res, (err: any) => {
-        if (err) {
-          const isTooLarge = err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413;
-          const errorCode = isTooLarge ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON';
-          const errorMessage = isTooLarge
-            ? 'Image payload is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.'
-            : 'Invalid JSON upload payload. Please try uploading the image again or enter Target Total Odds manually.';
-          console.error('[POST /api/ticket/remix-extract] Body parse error:', {
-            errorCode,
-            status: isTooLarge ? 413 : 400,
-            type: err?.type,
-            message: err?.message,
-          });
-          return res.status(isTooLarge ? 413 : 400).json({
-            ok: false,
-            errorCode,
-            errorMessage,
-            error: errorMessage,
-            manualRequired: true,
-          });
-        }
-        return next();
-      });
-    }
-    return next();
-  }
-  return defaultJsonParser(req, res, next);
-});
+app.use('/api/ticket/remix-extract', express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '512kb' }));
 
 app.use('/api', (_req, res, next) => {
   res.setHeader('Content-Type', 'application/json');
@@ -2776,760 +2750,659 @@ function getExpandedMatchesForTickets(): { match: NormalizedMatch; selections: O
   return results;
 }
 
-const MAX_REMIX_IMAGE_BYTES = 4 * 1024 * 1024;
-const ALLOWED_REMIX_IMAGE_MIMES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
+// --- Gemini Vision Remix Slip Extraction & External Booking Code Lookup ---
+const REMIX_MODEL = 'gemini-3.5-flash-lite';
+const REMIX_CACHE_TTL_MS = 15 * 60 * 1000;
+const REMIX_CACHE_MAX = 50;
+const REMIX_COOLDOWN_MS = 60 * 1000;
+const REMIX_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+const ALLOWED_REMIX_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+interface RemixCacheEntry {
+  payload: any;
+  ts: number;
+}
+const remixExtractCache = new Map<string, RemixCacheEntry>();
+let remixUpstreamCooldownUntil = 0;
+
+const BOOKING_CACHE_TTL_MS = 5 * 60 * 1000;
+const BOOKING_CACHE_MAX = 100;
+const bookingCodeCache = new Map<string, RemixCacheEntry>();
+const ALLOWED_SPORTSBOOKS = new Set<SupportedBookingSportsbook>([
+  'auto',
+  'surepredict',
+  'sportybet_ng',
+  'bet9ja',
+  'msport',
+  '1xbet',
 ]);
 
-const DEFAULT_REMIX_EXTRACT_MODEL = 'gemini-3.5-flash-lite';
-const REMIX_EXTRACT_TIMEOUT_MS = 12_000;
-const AI_HEALTH_TIMEOUT_MS = 5_000;
-
-function getRemixExtractModel(): string {
-  const explicit = process.env.GEMINI_REMIX_MODEL?.trim();
-  if (explicit) return explicit;
-  const singleOverride = process.env.GEMINI_MODEL?.trim();
-  if (singleOverride) return singleOverride;
-  const firstFromList = process.env.GEMINI_REMIX_MODELS?.split(',')
-    .map((m) => m.trim())
-    .find(Boolean);
-  if (firstFromList) return firstFromList;
-  return DEFAULT_REMIX_EXTRACT_MODEL;
+function getGeminiApiKey(): string {
+  return (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
 }
 
-function stripDataUrlPrefix(raw: string): { mimeType: string; base64: string } {
-  const trimmed = String(raw || '').trim();
-  const dataUrlMatch = trimmed.match(/^data:([^;,]+);base64,(.*)$/is);
-  if (dataUrlMatch) {
-    return {
-      mimeType: normalizeImageMime(dataUrlMatch[1]),
-      base64: dataUrlMatch[2].replace(/\s+/g, ''),
-    };
-  }
-  return {
-    mimeType: '',
-    base64: trimmed.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, ''),
-  };
-}
-
-function parseJsonResponseText(rawText: string): any {
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  return JSON.parse(cleaned);
-}
-
-function maskApiKey(key: string): string {
-  const trimmed = key.trim();
-  if (!trimmed) return 'empty';
-  if (trimmed.length <= 8) return '***';
-  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
-}
-
-function getGeminiServerClient(): { client: GoogleGenAI; keySource: string; keyPreview: string } | null {
-  const geminiRaw = (process.env.GEMINI_API_KEY || '').trim();
-  const googleRaw = (process.env.GOOGLE_API_KEY || '').trim();
-  const genaiRaw = (process.env.GOOGLE_GENAI_API_KEY || '').trim();
-  const apiKey = (geminiRaw || googleRaw || genaiRaw || '').trim();
+function createGeminiClient(): GoogleGenAI | null {
+  const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
-
-  const keySource = geminiRaw
-    ? 'GEMINI_API_KEY'
-    : googleRaw
-      ? 'GOOGLE_API_KEY'
-      : 'GOOGLE_GENAI_API_KEY';
-
-  return {
-    client: new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    }),
-    keySource,
-    keyPreview: maskApiKey(apiKey),
-  };
-}
-
-function redactSensitiveText(input: unknown): string {
-  return String(input || '')
-    .replace(/AIza[0-9A-Za-z_-]{10,}/g, '[REDACTED_KEY]')
-    .replace(/Bearer\s+[0-9A-Za-z._-]+/gi, 'Bearer [REDACTED]')
-    .replace(/((?:api[_-]?key|x-goog-api-key|key)\s*[:=]\s*['"]?)[^\s'",}&]+/gi, '$1[REDACTED]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 260);
-}
-
-function extractUpstreamStatus(err: any): number | null {
-  const raw = err?.status ?? err?.statusCode ?? err?.response?.status ?? err?.error?.code;
-  const num = Number(raw);
-  return Number.isInteger(num) && num >= 100 && num <= 599 ? num : null;
-}
-
-function classifyRemixExtractError(err: any, model: string): {
-  status: number;
-  errorCode: string;
-  errorMessage: string;
-  upstreamStatus: number | null;
-  rawMessage: string;
-} {
-  const rawMessage = redactSensitiveText(err?.message || err?.error?.message || String(err || 'Unknown error'));
-  const upstreamStatus = extractUpstreamStatus(err);
-  const lower = rawMessage.toLowerCase();
-
-  if (err?.message === 'GEMINI_TIMEOUT' || err?.name === 'AbortError' || lower.includes('timed out')) {
-    return {
-      status: 504,
-      errorCode: 'GEMINI_TIMEOUT',
-      errorMessage: `Slip scanning timed out after ${Math.round(REMIX_EXTRACT_TIMEOUT_MS / 1000)}s (model: ${model}). Enter Target Total Odds and locked markets manually below or retry.`,
-      upstreamStatus,
-      rawMessage,
-    };
-  }
-
-  if (
-    upstreamStatus === 401 ||
-    upstreamStatus === 403 ||
-    lower.includes('api key not valid') ||
-    lower.includes('api_key_invalid') ||
-    lower.includes('invalid api key') ||
-    lower.includes('unauthenticated') ||
-    lower.includes('permission_denied') ||
-    lower.includes('permission denied')
-  ) {
-    return {
-      status: upstreamStatus || 401,
-      errorCode: 'INVALID_API_KEY',
-      errorMessage: `AI key rejected by upstream API (${upstreamStatus || 'auth error'}). Check GEMINI_API_KEY / GOOGLE_API_KEY in server environment variables, or enter odds manually below.`,
-      upstreamStatus,
-      rawMessage,
-    };
-  }
-
-  if (
-    upstreamStatus === 404 ||
-    lower.includes('not_found') ||
-    lower.includes('not found') ||
-    lower.includes('unknown model') ||
-    (lower.includes('model') && lower.includes('not supported'))
-  ) {
-    return {
-      status: 502,
-      errorCode: 'MODEL_NOT_FOUND',
-      errorMessage: `Configured extraction model "${model}" was not found or is unsupported (${upstreamStatus || 404}). ${rawMessage || 'Enter odds manually below.'}`,
-      upstreamStatus,
-      rawMessage,
-    };
-  }
-
-  if (
-    upstreamStatus === 429 ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('quota') ||
-    lower.includes('rate limit')
-  ) {
-    return {
-      status: 429,
-      errorCode: 'QUOTA_EXCEEDED',
-      errorMessage: `AI scanning quota or rate limit exceeded (HTTP ${upstreamStatus || 429}). Please retry later or enter Target Total Odds and markets manually below.`,
-      upstreamStatus,
-      rawMessage,
-    };
-  }
-
-  if (upstreamStatus === 413 || lower.includes('payload too large') || lower.includes('entity too large')) {
-    return {
-      status: 413,
-      errorCode: 'PAYLOAD_TOO_LARGE',
-      errorMessage: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually below.',
-      upstreamStatus,
-      rawMessage,
-    };
-  }
-
-  if (upstreamStatus === 400 || lower.includes('invalid_argument')) {
-    return {
-      status: 400,
-      errorCode: 'INVALID_REQUEST',
-      errorMessage: `Slip image request was rejected by the AI model (${model}): ${rawMessage || 'Invalid request'}. Try another screenshot or enter odds manually below.`,
-      upstreamStatus,
-      rawMessage,
-    };
-  }
-
-  if (upstreamStatus === 503 || lower.includes('unavailable') || lower.includes('overloaded')) {
-    return {
-      status: 503,
-      errorCode: 'SERVICE_UNAVAILABLE',
-      errorMessage: `AI extraction service is temporarily unavailable (HTTP ${upstreamStatus || 503}, model: ${model}). Retry shortly or enter odds manually below.`,
-      upstreamStatus,
-      rawMessage,
-    };
-  }
-
-  const httpStatus = upstreamStatus && upstreamStatus >= 400 ? upstreamStatus : 500;
-  return {
-    status: httpStatus,
-    errorCode: 'EXTRACTION_FAILED',
-    errorMessage: `Slip extraction failed (HTTP ${httpStatus}, model: ${model}): ${rawMessage || 'Unexpected server error'}. Enter Target Total Odds and markets manually below.`,
-    upstreamStatus,
-    rawMessage,
-  };
-}
-
-function normalizeImageMime(raw: string | undefined | null): string {
-  const clean = String(raw || '').split(';')[0].trim().toLowerCase();
-  if (clean === 'image/jpg') return 'image/jpeg';
-  return clean;
-}
-
-function detectImageMimeFromBytes(buf: Buffer): string | null {
-  if (buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
-  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return 'image/gif';
-  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
-    return 'image/webp';
-  }
-  return null;
-}
-
-async function readMultipartImageUpload(
-  req: express.Request,
-  contentType: string
-): Promise<{ buffer: Buffer; mimeType: string } | { errorCode: string; error: string; status: number }> {
-  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
-  const boundary = boundaryMatch?.[1] || boundaryMatch?.[2];
-  if (!boundary) {
-    return {
-      errorCode: 'INVALID_UPLOAD_FORMAT',
-      error: 'Invalid multipart upload format (missing boundary). Please upload an image or enter Target Total Odds manually.',
-      status: 400,
-    };
-  }
-
-  const maxRawBody = MAX_REMIX_IMAGE_BYTES + 256 * 1024;
-  const chunks: Buffer[] = [];
-  let total = 0;
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      req.on('data', (chunk: Buffer) => {
-        total += chunk.length;
-        if (total > maxRawBody) {
-          reject(new Error('PAYLOAD_TOO_LARGE'));
-          req.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      });
-      req.on('end', () => resolve());
-      req.on('error', (err) => reject(err));
-    });
-  } catch (err: any) {
-    if (err?.message === 'PAYLOAD_TOO_LARGE') {
-      return {
-        errorCode: 'PAYLOAD_TOO_LARGE',
-        error: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.',
-        status: 413,
-      };
-    }
-    return {
-      errorCode: 'UPLOAD_INTERRUPTED',
-      error: 'Upload stream was interrupted. Please retry or enter Target Total Odds manually.',
-      status: 400,
-    };
-  }
-
-  const raw = Buffer.concat(chunks);
-  const boundaryBuf = Buffer.from(`--${boundary}`);
-  let pos = raw.indexOf(boundaryBuf);
-  while (pos !== -1) {
-    const partStart = pos + boundaryBuf.length;
-    if (raw.subarray(partStart, partStart + 2).toString('ascii') === '--') break;
-    const headerStart = raw.subarray(partStart, partStart + 2).toString('ascii') === '\r\n' ? partStart + 2 : partStart;
-    const headerEnd = raw.indexOf(Buffer.from('\r\n\r\n'), headerStart);
-    if (headerEnd === -1) break;
-    const headerText = raw.subarray(headerStart, headerEnd).toString('utf8');
-    const bodyStart = headerEnd + 4;
-    const nextBoundary = raw.indexOf(boundaryBuf, bodyStart);
-    if (nextBoundary === -1) break;
-    const bodyEnd = raw.subarray(nextBoundary - 2, nextBoundary).toString('ascii') === '\r\n' ? nextBoundary - 2 : nextBoundary;
-
-    const ctMatch = headerText.match(/content-type:\s*([^\r\n]+)/i);
-    if (ctMatch && ctMatch[1].toLowerCase().includes('image/')) {
-      const fileBuf = raw.subarray(bodyStart, bodyEnd);
-      if (fileBuf.length > MAX_REMIX_IMAGE_BYTES) {
-        return {
-          errorCode: 'PAYLOAD_TOO_LARGE',
-          error: 'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually.',
-          status: 413,
-        };
-      }
-      const mimeType = normalizeImageMime(ctMatch[1]);
-      return { buffer: fileBuf, mimeType };
-    }
-    pos = nextBoundary;
-  }
-
-  return {
-    errorCode: 'EMPTY_UPLOAD',
-    error: 'No image file found in upload. Please pick a JPEG, PNG, or WebP slip image.',
-    status: 400,
-  };
-}
-
-const remixExtractCache = new Map<string, { payload: Record<string, unknown>; expiresAt: number }>();
-const REMIX_CACHE_TTL_MS = 15 * 60 * 1000;
-const REMIX_CACHE_MAX_ENTRIES = 50;
-
-app.get('/api/health/ai', async (_req, res) => {
-  res.setHeader('Content-Type', 'application/json');
-  const startedAt = Date.now();
-  const model = getRemixExtractModel();
-  const gemini = getGeminiServerClient();
-
-  if (!gemini) {
-    return res.status(503).json({
-      ok: false,
-      keyConfigured: false,
-      keySource: 'none',
-      model,
-      timeoutMs: AI_HEALTH_TIMEOUT_MS,
-      latencyMs: Date.now() - startedAt,
-      errorCode: 'MISSING_API_KEY',
-      errorMessage: 'AI API key is not configured on the server (checked GEMINI_API_KEY, GOOGLE_API_KEY, GOOGLE_GENAI_API_KEY).',
-    });
-  }
-
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), AI_HEALTH_TIMEOUT_MS);
-
-  try {
-    const modelInfo = await aiModelsGetWithSignal(gemini.client, model, controller.signal);
-    return res.status(200).json({
-      ok: true,
-      keyConfigured: true,
-      keySource: gemini.keySource,
-      model,
-      resolvedModel: modelInfo?.name || model,
-      timeoutMs: AI_HEALTH_TIMEOUT_MS,
-      latencyMs: Date.now() - startedAt,
-    });
-  } catch (err: any) {
-    const isAbort = controller.signal.aborted || err?.name === 'AbortError';
-    const classified = classifyRemixExtractError(
-      isAbort ? new Error('GEMINI_TIMEOUT') : err,
-      model
-    );
-    console.error('[GET /api/health/ai] Health check failed:', {
-      errorCode: classified.errorCode,
-      status: classified.status,
-      upstreamStatus: classified.upstreamStatus,
-      model,
-      keySource: gemini.keySource,
-      keyPreview: gemini.keyPreview,
-      message: classified.rawMessage,
-    });
-    return res.status(classified.status).json({
-      ok: false,
-      keyConfigured: true,
-      keySource: gemini.keySource,
-      model,
-      timeoutMs: AI_HEALTH_TIMEOUT_MS,
-      latencyMs: Date.now() - startedAt,
-      errorCode: classified.errorCode,
-      errorMessage: classified.errorMessage,
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
-});
-
-async function aiModelsGetWithSignal(
-  client: GoogleGenAI,
-  model: string,
-  abortSignal: AbortSignal
-) {
-  return client.models.get({
-    model,
-    config: { abortSignal },
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
   });
 }
 
+function matchesImageMagicBytes(buf: Buffer, mimeType: string): boolean {
+  if (buf.length < 12) return false;
+  if (mimeType === 'image/jpeg') {
+    return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      buf[0] === 0x89 &&
+      buf[1] === 0x50 &&
+      buf[2] === 0x4e &&
+      buf[3] === 0x47
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buf.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function isSafeExternalLookupUrl(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function setBoundedCache(cache: Map<string, RemixCacheEntry>, maxSize: number, key: string, payload: any) {
+  if (cache.size >= maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest) cache.delete(oldest);
+  }
+  cache.set(key, { payload, ts: Date.now() });
+}
+
+function buildNormalizedPatternFromLegs(
+  rawLegs: any[],
+  source: 'image' | 'booking_code',
+  sourceLabel: string,
+  explicitTotalOdds: number | null,
+  sport: 'football' | 'basketball' = 'football',
+): {
+  legs: DecodedBookingSelection[];
+  blueprint: ReturnType<typeof buildSlipBlueprint>;
+  remixPattern: RemixPattern | null;
+  blockedRemoved: RemixMarketStyle[];
+} {
+  const mapped: DecodedBookingSelection[] = [];
+  const blockedSet = new Set<RemixMarketStyle>();
+
+  for (const item of rawLegs.slice(0, 40)) {
+    const matchText = String(
+      item?.match ||
+      item?.fixture ||
+      item?.event ||
+      (item?.homeTeam && item?.awayTeam ? `${item.homeTeam} vs ${item.awayTeam}` : '') ||
+      ''
+    ).trim();
+    const market = String(item?.market || item?.marketName || item?.marketLabel || '').trim();
+    const selection = String(item?.selection || item?.outcome || item?.pick || item?.selectionLabel || '').trim();
+    if (!matchText && !market && !selection) continue;
+
+    let style = normalizeRemixMarketStyle(String(item?.marketStyle || ''));
+    if (style === 'unknown') {
+      style = classifySelectionMarketStyle(market, selection, sport);
+    }
+
+    const blocked = isHardBlockedRemixStyle(style);
+    if (blocked && style !== 'unknown') {
+      blockedSet.add(style);
+    }
+
+    const parsedOdds = Number(String(item?.odds ?? item?.decimalOdds ?? '').replace(/[^0-9.]/g, ''));
+    const odds = Number.isFinite(parsedOdds) && parsedOdds >= 1.01 && parsedOdds <= 250
+      ? Number(parsedOdds.toFixed(2))
+      : null;
+
+    mapped.push({
+      match: matchText || 'Unknown fixture',
+      competition: item?.competition || item?.league ? String(item.competition || item.league).slice(0, 80) : undefined,
+      market: market || formatRemixMarketStyleLabel(style),
+      selection: selection || formatRemixMarketStyleLabel(style),
+      marketStyle: style,
+      odds,
+      supported: !blocked,
+    });
+  }
+
+  const deduped = deduplicateDecodedLegs(mapped);
+  const supportedLegs = deduped.filter((l) => l.supported && !isHardBlockedRemixStyle(l.marketStyle));
+  const blueprint = buildSlipBlueprint(supportedLegs, explicitTotalOdds);
+  const originalMatches = deduped
+    .map((l) => l.match)
+    .filter((m) => m && m !== 'Unknown fixture');
+
+  const allowedMarketStyles = Object.keys(blueprint.marketMix) as RemixMarketStyle[];
+  const remixPattern = sanitizeRemixPattern({
+    source,
+    sourceLabel,
+    totalOdds: blueprint.totalOdds,
+    legCount: supportedLegs.length || Math.max(1, deduped.length),
+    allowedMarketStyles,
+    marketMix: blueprint.marketMix,
+    minConfidencePct: REMIX_MIN_CONFIDENCE_PCT,
+    oddsBandMin: blueprint.oddsBandMin,
+    oddsBandMax: blueprint.oddsBandMax,
+    originalMatches,
+    blockedRemoved: Array.from(blockedSet),
+  });
+
+  return {
+    legs: deduped,
+    blueprint,
+    remixPattern,
+    blockedRemoved: Array.from(blockedSet),
+  };
+}
+
+app.get('/api/health/ai', (_req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  const configured = Boolean(getGeminiApiKey());
+  const bookingProviderConfigured = Boolean(
+    (process.env.BOOKING_CODE_API_KEY || '').trim() &&
+    (process.env.BOOKING_CODE_API_URL || '').trim()
+  );
+  return res.status(200).json({
+    ok: true,
+    visionConfigured: configured,
+    model: REMIX_MODEL,
+    cooldownActive: Date.now() < remixUpstreamCooldownUntil,
+    bookingProviderConfigured,
+  });
+});
+
 app.post('/api/ticket/remix-extract', async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
-  let activeKeySource = 'none';
-  let activeKeyPreview = 'none';
-  const activeModel = getRemixExtractModel();
-
-  const respondError = (
-    status: number,
-    errorCode: string,
-    errorMessage: string,
-    extra?: Record<string, unknown>
-  ) =>
-    res.status(status).json({
-      ok: false,
-      errorCode,
-      errorMessage,
-      error: errorMessage,
-      manualRequired: true,
-      ...(extra || {}),
-    });
-
+  let timedOut = false;
+  let clientDisconnected = false;
   try {
-    let imageBuffer: Buffer | null = null;
-    let mimeType = '';
-    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawDataUrl = String(body.imageBase64 || body.image || '').trim();
+    const sport: 'football' | 'basketball' = body.sport === 'basketball' ? 'basketball' : 'football';
 
-    if (contentType.includes('multipart/form-data')) {
-      const parsed = await readMultipartImageUpload(req, String(req.headers['content-type'] || ''));
-      if ('error' in parsed) {
-        return respondError(parsed.status, parsed.errorCode, parsed.error);
-      }
-      imageBuffer = parsed.buffer;
-      mimeType = parsed.mimeType;
-    } else {
-      const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const rawInput = typeof body.imageBase64 === 'string' ? body.imageBase64.trim() : '';
-      if (!rawInput) {
-        return respondError(
-          400,
-          'EMPTY_UPLOAD',
-          'Please upload a bet slip image or enter Target Total Odds and locked markets manually below.'
-        );
-      }
-
-      const stripped = stripDataUrlPrefix(rawInput);
-      mimeType = stripped.mimeType || normalizeImageMime(body.mimeType);
-      const base64Data = stripped.base64;
-
-      if (!base64Data) {
-        return respondError(
-          400,
-          'EMPTY_UPLOAD',
-          'Uploaded image data was empty after stripping the data URL prefix. Please upload a JPEG, PNG, or WebP image.'
-        );
-      }
-      if (base64Data.length > Math.ceil((MAX_REMIX_IMAGE_BYTES * 4) / 3) + 64) {
-        return respondError(
-          413,
-          'PAYLOAD_TOO_LARGE',
-          'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually below.'
-        );
-      }
-      imageBuffer = Buffer.from(base64Data, 'base64');
-    }
-
-    if (!imageBuffer || imageBuffer.length === 0) {
-      return respondError(
-        400,
-        'EMPTY_UPLOAD',
-        'Uploaded image could not be read (0 bytes). Please enter Target Total Odds manually below.'
-      );
-    }
-    if (imageBuffer.length > MAX_REMIX_IMAGE_BYTES) {
-      return respondError(
-        413,
-        'PAYLOAD_TOO_LARGE',
-        'Image is too large (max 4 MB). Please upload a smaller image or enter Target Total Odds manually below.'
-      );
-    }
-
-    const sniffedMime = detectImageMimeFromBytes(imageBuffer);
-    const finalMime = normalizeImageMime(sniffedMime || mimeType);
-    if (!finalMime || !ALLOWED_REMIX_IMAGE_MIMES.has(finalMime)) {
-      return respondError(
-        400,
-        'UNSUPPORTED_IMAGE_FORMAT',
-        `Unsupported image format (${finalMime || 'unknown'}). Please upload a JPEG, PNG, or WebP slip image.`
-      );
-    }
-
-    const cleanBase64 = imageBuffer.toString('base64');
-
-    // Serve cached extraction immediately for repeated uploads of the same image
-    const imageHash = crypto.createHash('sha256').update(imageBuffer).digest('hex');
-    const cached = remixExtractCache.get(imageHash);
-    if (cached && cached.expiresAt > Date.now()) {
-      return res.status(200).json(cached.payload);
-    }
-
-    const gemini = getGeminiServerClient();
-    if (!gemini) {
-      console.error('[POST /api/ticket/remix-extract] Missing AI API key:', {
-        errorCode: 'MISSING_API_KEY',
-        status: 503,
-        model: activeModel,
-        checkedEnvVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENAI_API_KEY'],
+    if (!rawDataUrl) {
+      return res.status(400).json({
+        ok: false,
+        errorCode: 'MISSING_IMAGE',
+        manualRequired: true,
+        errorMessage: 'Please upload a winning slip screenshot first.',
       });
-      return respondError(
-        503,
-        'MISSING_API_KEY',
-        'AI API key is not configured on the server (checked GEMINI_API_KEY, GOOGLE_API_KEY, GOOGLE_GENAI_API_KEY). Enter Target Total Odds and locked markets manually below.'
-      );
     }
-    activeKeySource = gemini.keySource;
-    activeKeyPreview = gemini.keyPreview;
-    console.info('[POST /api/ticket/remix-extract] Using AI API key:', {
-      keySource: activeKeySource,
-      keyPreview: activeKeyPreview,
-      model: activeModel,
-      timeoutMs: REMIX_EXTRACT_TIMEOUT_MS,
-      imageBytes: imageBuffer.length,
-    });
-    const ai = gemini.client;
 
-    const extractionPrompt =
-      'You are an accurate sports betting slip OCR extractor. Inspect this sports betting slip screenshot carefully and return ONLY valid JSON with this exact shape:\n' +
-      '{\n' +
-      '  "readable": true | false,\n' +
-      '  "totalOdds": number | null,\n' +
-      '  "legCount": integer | null,\n' +
-      '  "legs": [\n' +
-      '    {\n' +
-      '      "match": "Home vs Away",\n' +
-      '      "marketCategory": "HOME_WIN|AWAY_WIN|DRAW|DOUBLE_CHANCE_1X|DOUBLE_CHANCE_X2|DOUBLE_CHANCE_12|EARLY_PAYOUT_1UP|EARLY_PAYOUT_2UP|DRAW_NO_BET|OVER_1_5|OVER_2_5|OVER_3_5|UNDER_2_5|UNDER_3_5|UNDER_4_5|BTTS_YES|BTTS_NO|HANDICAP|CORNERS|CARDS|MONEYLINE_HOME|MONEYLINE_AWAY|SPREAD|TOTAL_OVER|TOTAL_UNDER",\n' +
-      '      "selection": "Exact selection shown on slip",\n' +
-      '      "line": number | null,\n' +
-      '      "decimalOdds": number | null\n' +
-      '    }\n' +
-      '  ],\n' +
-      '  "detectedMarkets": ["..."],\n' +
-      '  "note": "Brief summary"\n' +
-      '}\n' +
-      'Rules:\n' +
-      '1. Convert combined and individual leg odds to decimal format.\n' +
-      '2. Capture the exact market type of every visible leg (distinguish Home Win vs Away Win, 1X vs X2, Over 1.5 vs Over 2.5, BTTS Yes vs BTTS No, Draw No Bet).\n' +
-      '3. Do NOT invent markets or legs not clearly visible on the slip. Do NOT output "CORNERS", "CARDS", or "HANDICAP" unless literally shown on the slip.\n' +
-      '4. If total odds are unreadable or absent, set "readable": false and "totalOdds": null.';
+    let mimeType = String(body.mimeType || '').toLowerCase().trim();
+    let base64Data = rawDataUrl;
+    const dataUrlMatch = rawDataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+    if (dataUrlMatch) {
+      mimeType = dataUrlMatch[1].toLowerCase();
+      base64Data = dataUrlMatch[2];
+    }
+    if (!ALLOWED_REMIX_MIME_TYPES.has(mimeType)) {
+      return res.status(400).json({
+        ok: false,
+        errorCode: 'UNSUPPORTED_IMAGE_TYPE',
+        manualRequired: true,
+        errorMessage: 'Only JPEG, PNG, and WebP slip screenshots are supported.',
+      });
+    }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REMIX_EXTRACT_TIMEOUT_MS);
-    let rawText = '';
+    const imgBuf = Buffer.from(base64Data, 'base64');
+    if (imgBuf.length === 0 || imgBuf.length > REMIX_MAX_IMAGE_BYTES) {
+      return res.status(400).json({
+        ok: false,
+        errorCode: 'IMAGE_TOO_LARGE',
+        manualRequired: true,
+        errorMessage: 'Please upload an image under 4 MB.',
+      });
+    }
+    if (!matchesImageMagicBytes(imgBuf, mimeType)) {
+      return res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_IMAGE_FILE',
+        manualRequired: true,
+        errorMessage: 'The uploaded file does not appear to be a valid JPEG, PNG, or WebP image.',
+      });
+    }
 
-    try {
-      const result = await ai.models.generateContent({
-        model: activeModel,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inlineData: {
-                  mimeType: finalMime,
-                  data: cleanBase64,
-                },
-              },
-              {
-                text: extractionPrompt,
-              },
-            ],
+    const hash = crypto.createHash('sha256').update(imgBuf).update(`:${sport}`).digest('hex');
+    const cached = remixExtractCache.get(hash);
+    if (cached && Date.now() - cached.ts < REMIX_CACHE_TTL_MS) {
+      return res.status(200).json({ ...cached.payload, cached: true });
+    }
+
+    if (Date.now() < remixUpstreamCooldownUntil) {
+      return res.status(200).json({
+        ok: false,
+        errorCode: 'TEMP_COOLDOWN',
+        manualRequired: true,
+        errorMessage: 'Slip scanner is briefly cooling down after a busy response. Try again in a minute or select your locked markets manually below.',
+      });
+    }
+
+    const ai = createGeminiClient();
+    if (!ai) {
+      return res.status(200).json({
+        ok: false,
+        errorCode: 'VISION_NOT_CONFIGURED',
+        manualRequired: true,
+        errorMessage: 'Server slip scanner is not configured on this environment. You can still lock exact markets and target odds manually below or load a booking code.',
+      });
+    }
+
+    const schema = {
+      type: 'object',
+      properties: {
+        totalOdds: { type: ['number', 'null'] },
+        legCount: { type: 'integer' },
+        sportsbook: { type: 'string' },
+        legs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              match: { type: 'string' },
+              competition: { type: 'string' },
+              market: { type: 'string' },
+              selection: { type: 'string' },
+              marketStyle: { type: 'string' },
+              odds: { type: ['number', 'null'] },
+            },
+            required: ['match', 'market', 'selection', 'marketStyle'],
           },
-        ],
-        config: {
-          responseMimeType: 'application/json',
-          abortSignal: controller.signal,
         },
-      });
-
-      const fallbackParts = result?.candidates?.[0]?.content?.parts;
-      const joinedPartText = Array.isArray(fallbackParts)
-        ? fallbackParts
-            .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
-            .join('')
-            .trim()
-        : '';
-      rawText = (result?.text?.trim() || joinedPartText || '').trim();
-    } catch (callErr: any) {
-      if (controller.signal.aborted || callErr?.name === 'AbortError') {
-        throw new Error('GEMINI_TIMEOUT');
-      }
-      throw callErr;
-    } finally {
-      clearTimeout(timeoutId);
-    }
-
-    if (!rawText) {
-      console.error('[POST /api/ticket/remix-extract] Empty model output:', {
-        errorCode: 'EMPTY_MODEL_OUTPUT',
-        status: 422,
-        model: activeModel,
-        keySource: activeKeySource,
-        keyPreview: activeKeyPreview,
-      });
-      return respondError(
-        422,
-        'EMPTY_MODEL_OUTPUT',
-        `Model "${activeModel}" returned no text for this image. Please upload a clearer slip screenshot or enter Target Total Odds manually below.`
-      );
-    }
-
-    let parsedJson: any;
-    try {
-      parsedJson = parseJsonResponseText(rawText);
-    } catch (parseErr: any) {
-      console.error('[POST /api/ticket/remix-extract] Invalid JSON from model:', {
-        errorCode: 'INVALID_MODEL_JSON',
-        status: 422,
-        model: activeModel,
-        keySource: activeKeySource,
-        keyPreview: activeKeyPreview,
-        message: parseErr?.message,
-      });
-      return respondError(
-        422,
-        'INVALID_MODEL_JSON',
-        `Model "${activeModel}" returned invalid JSON while reading this image. Please retry or enter Target Total Odds manually below.`
-      );
-    }
-
-    const totalOddsNum =
-      typeof parsedJson?.totalOdds === 'number' && Number.isFinite(parsedJson.totalOdds)
-        ? Math.round(parsedJson.totalOdds * 100) / 100
-        : null;
-    const legCountNum =
-      typeof parsedJson?.legCount === 'number' &&
-      Number.isInteger(parsedJson.legCount) &&
-      parsedJson.legCount >= 1 &&
-      parsedJson.legCount <= 60
-        ? parsedJson.legCount
-        : null;
-
-    // Normalize every extracted leg into canonical RemixLegTemplate entries
-    const normalizedLegs: RemixLegTemplate[] = [];
-    const allowedStyleSet = new Set<RemixMarketStyle>();
-    const originalMatchesSet = new Set<string>();
-    if (Array.isArray(parsedJson?.legs)) {
-      for (let i = 0; i < Math.min(30, parsedJson.legs.length); i++) {
-        const rawLeg = parsedJson.legs[i];
-        if (!rawLeg || typeof rawLeg !== 'object') continue;
-        const matchStr = typeof rawLeg.match === 'string' ? rawLeg.match.trim().slice(0, 120) : '';
-        const selectionStr = typeof rawLeg.selection === 'string' ? rawLeg.selection.trim().slice(0, 80) : '';
-        const marketCatStr = typeof rawLeg.marketCategory === 'string' ? rawLeg.marketCategory.trim().slice(0, 60) : '';
-        const lineNum =
-          typeof rawLeg.line === 'number' && Number.isFinite(rawLeg.line) && rawLeg.line >= 0.5 && rawLeg.line <= 400
-            ? Math.round(rawLeg.line * 10) / 10
-            : null;
-        const decOdds =
-          typeof rawLeg.decimalOdds === 'number' &&
-          Number.isFinite(rawLeg.decimalOdds) &&
-          rawLeg.decimalOdds >= 1.01 &&
-          rawLeg.decimalOdds <= 500
-            ? Math.round(rawLeg.decimalOdds * 100) / 100
-            : null;
-
-        const style = normalizeRemixMarketStyle({
-          marketStyle: marketCatStr,
-          marketCategory: marketCatStr,
-          selection: selectionStr,
-          line: lineNum,
-          match: matchStr,
-        });
-        if (!style) continue;
-        allowedStyleSet.add(style);
-        if (matchStr.length >= 5) originalMatchesSet.add(matchStr);
-        normalizedLegs.push({
-          index: normalizedLegs.length,
-          marketStyle: style,
-          marketLabel: formatRemixMarketStyleLabel(style),
-          rawText: selectionStr || formatRemixMarketStyleLabel(style),
-          decimalOdds: decOdds,
-          line: lineNum,
-          ...(matchStr ? { originalMatch: matchStr } : {}),
-        });
-      }
-    }
-
-    // Only normalize detectedMarkets fallback if per-leg array produced zero styles
-    if (allowedStyleSet.size === 0 && Array.isArray(parsedJson?.detectedMarkets)) {
-      for (const m of parsedJson.detectedMarkets.slice(0, 12)) {
-        const style = normalizeRemixMarketStyle({ marketLabel: String(m || '') });
-        if (style) allowedStyleSet.add(style);
-      }
-    }
-
-    const detectedMarkets =
-      allowedStyleSet.size > 0
-        ? Array.from(allowedStyleSet).map((s) => formatRemixMarketStyleLabel(s))
-        : Array.isArray(parsedJson?.detectedMarkets)
-          ? parsedJson.detectedMarkets
-              .map((m: unknown) => String(m || '').trim().slice(0, 48))
-              .filter(Boolean)
-              .slice(0, 6)
-          : [];
-
-    const remixPattern: RemixPattern | null =
-      allowedStyleSet.size > 0
-        ? {
-            legs: normalizedLegs,
-            allowedMarketStyles: Array.from(allowedStyleSet),
-            originalMatches: Array.from(originalMatchesSet),
-            targetLegCount: legCountNum || (normalizedLegs.length > 0 ? normalizedLegs.length : null),
-          }
-        : null;
-
-    const note = typeof parsedJson?.note === 'string' ? parsedJson.note.trim().slice(0, 200) : '';
-
-    if (!parsedJson?.readable || !totalOddsNum || totalOddsNum < 1.05 || totalOddsNum > 50000) {
-      return respondError(
-        422,
-        'SLIP_UNREADABLE',
-        'Could not read valid Total Odds clearly from this slip image—please double-check or enter Target Total Odds and locked markets manually below.',
-        {
-          legCount: legCountNum || (normalizedLegs.length > 0 ? normalizedLegs.length : null),
-          detectedMarkets,
-          remixPattern,
-          note,
-        }
-      );
-    }
-
-    const responsePayload = {
-      ok: true,
-      readable: true,
-      totalOdds: Math.min(5000, totalOddsNum),
-      rawTotalOdds: totalOddsNum,
-      legCount: legCountNum || (normalizedLegs.length > 0 ? normalizedLegs.length : null),
-      detectedMarkets,
-      remixPattern,
-      note:
-        note ||
-        (detectedMarkets.length > 0
-          ? `Extracted ${totalOddsNum.toFixed(2)}x across exact markets: ${detectedMarkets.join(', ')}.`
-          : `Extracted ${totalOddsNum.toFixed(2)}x total odds from slip.`),
+      },
+      required: ['legs'],
     };
 
-    if (remixExtractCache.size >= REMIX_CACHE_MAX_ENTRIES) {
-      const oldestKey = remixExtractCache.keys().next().value;
-      if (oldestKey) remixExtractCache.delete(oldestKey);
-    }
-    remixExtractCache.set(imageHash, {
-      payload: responsePayload,
-      expiresAt: Date.now() + REMIX_CACHE_TTL_MS,
-    });
+    const promptText = [
+      `Extract every unique bet leg from this ${sport} betting slip screenshot.`,
+      'Return JSON matching the schema with NO duplicate matches (1 leg per fixture).',
+      'For totalOdds, read the explicit Total Odds / Combined Odds summary number on the slip if visible, otherwise null.',
+      'For marketStyle, classify each leg into one exact value from:',
+      'home_win, away_win, draw, double_chance_1x, double_chance_x2, double_chance_12, 1x2_1up, over_0_5, over_1_5, over_2_5, over_3_5, under_1_5, under_2_5, under_3_5, under_4_5, btts_yes, btts_no, draw_no_bet, basketball_moneyline, basketball_total_over, basketball_total_under, corners, cards, handicap, unknown.',
+      'Include corners/cards/handicap accurately if present on the screenshot so the app can transparently tell the user they are excluded.',
+      'Do NOT invent matches or odds that are not visible.',
+    ].join('\n');
 
-    return res.status(200).json(responsePayload);
+    const controller = new AbortController();
+    const REMIX_EXTRACT_TIMEOUT_MS = 35000;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, REMIX_EXTRACT_TIMEOUT_MS);
+    const onResponseClose = () => {
+      if (!res.writableEnded && !timedOut) {
+        clientDisconnected = true;
+        controller.abort();
+      }
+    };
+    res.on('close', onResponseClose);
+
+    let interaction: any;
+    try {
+      interaction = await ai.interactions.create(
+        {
+          model: REMIX_MODEL,
+          store: false,
+          generation_config: { thinking_level: 'minimal' },
+          input: [
+            {
+              type: 'image',
+              mime_type: mimeType,
+              data: base64Data,
+            },
+            {
+              type: 'text',
+              text: promptText,
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema,
+          },
+        } as any,
+        { signal: controller.signal } as any,
+      );
+    } finally {
+      clearTimeout(timer);
+      res.off('close', onResponseClose);
+    }
+
+    const rawText = String(interaction?.output_text || '').trim();
+    if (!rawText) {
+      return res.status(200).json({
+        ok: false,
+        errorCode: 'EMPTY_EXTRACTION',
+        manualRequired: true,
+        errorMessage: 'No readable slip text was detected. Try a clearer screenshot or lock markets manually below.',
+      });
+    }
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return res.status(200).json({
+        ok: false,
+        errorCode: 'INVALID_JSON',
+        manualRequired: true,
+        errorMessage: 'Could not parse the scanned slip cleanly. Please retry or lock your markets manually below.',
+      });
+    }
+
+    const rawLegs = Array.isArray(parsed?.legs) ? parsed.legs : [];
+    const parsedTotal = Number(parsed?.totalOdds);
+    const explicitTotalOdds =
+      Number.isFinite(parsedTotal) && parsedTotal >= 1.05 && parsedTotal <= 10000
+        ? Number(parsedTotal.toFixed(2))
+        : null;
+    const sportsbookName = String(parsed?.sportsbook || 'Uploaded Winning Slip').slice(0, 60);
+
+    const normalized = buildNormalizedPatternFromLegs(
+      rawLegs,
+      'image',
+      sportsbookName,
+      explicitTotalOdds,
+      sport,
+    );
+
+    if (!normalized.remixPattern || normalized.legs.length === 0) {
+      return res.status(200).json({
+        ok: false,
+        errorCode: 'NO_SUPPORTED_MARKETS',
+        manualRequired: true,
+        blockedRemoved: normalized.blockedRemoved,
+        errorMessage:
+          normalized.blockedRemoved.length > 0
+            ? `Only unsupported markets (${normalized.blockedRemoved.map(formatRemixMarketStyleLabel).join(', ')}) were found on that slip. Corners, cards, and handicaps are strictly excluded from Remix.`
+            : 'No readable match selections were detected. Try a sharper screenshot or lock markets manually below.',
+      });
+    }
+
+    const payload = {
+      ok: true,
+      sportsbook: sportsbookName,
+      totalOdds: normalized.blueprint.totalOdds,
+      legCount: normalized.remixPattern.legCount,
+      legs: normalized.legs,
+      blueprint: normalized.blueprint,
+      remixPattern: normalized.remixPattern,
+      blockedRemoved: normalized.blockedRemoved,
+      oddsWarning:
+        normalized.blueprint.totalOdds === null
+          ? 'Partial odds read from screenshot — confirm Target Total Odds below before generating.'
+          : null,
+    };
+
+    setBoundedCache(remixExtractCache, REMIX_CACHE_MAX, hash, payload);
+    return res.status(200).json(payload);
   } catch (err: any) {
-    const classified = classifyRemixExtractError(err, activeModel);
-    console.error('[POST /api/ticket/remix-extract] Extraction failed:', {
-      errorCode: classified.errorCode,
-      status: classified.status,
-      upstreamStatus: classified.upstreamStatus,
-      model: activeModel,
-      keySource: activeKeySource,
-      keyPreview: activeKeyPreview,
-      code: err?.code,
-      name: err?.name,
-      message: classified.rawMessage,
-      cause: err?.cause ? redactSensitiveText(err.cause?.message || err.cause) : undefined,
-      stack: typeof err?.stack === 'string' ? redactSensitiveText(err.stack.split('\n').slice(0, 4).join(' | ')) : undefined,
-    });
+    const errMsg = String(err?.message || err || '');
+    const isAbort = err?.name === 'AbortError' || errMsg.toLowerCase().includes('abort');
+    if (res.writableEnded || clientDisconnected) {
+      return;
+    }
+    if (isAbort && !res.headersSent) {
+      return res.status(200).json({
+        ok: false,
+        errorCode: 'TIMEOUT',
+        manualRequired: true,
+        errorMessage:
+          'Slip scan timed out before finishing. Try a smaller or cropped screenshot, or lock your exact markets manually below.',
+      });
+    }
+    if (!isAbort) {
+      remixUpstreamCooldownUntil = Date.now() + REMIX_COOLDOWN_MS;
+      console.warn('[POST /api/ticket/remix-extract] Fallback triggered:', errMsg);
+    }
     if (!res.headersSent) {
-      return respondError(classified.status, classified.errorCode, classified.errorMessage);
+      return res.status(200).json({
+        ok: false,
+        errorCode: 'SERVICE_UNAVAILABLE',
+        manualRequired: true,
+        errorMessage:
+          'Slip scanner is temporarily unavailable. You can still pick your locked markets manually below or load a booking code.',
+      });
+    }
+  }
+});
+
+app.post('/api/codes/lookup', async (req, res) => {
+  res.setHeader('Content-Type', 'application/json');
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const code = normalizeBookingCode(body.code);
+    const rawBook = String(body.sportsbook || 'auto').toLowerCase().trim() as SupportedBookingSportsbook;
+    const sportsbook: SupportedBookingSportsbook = ALLOWED_SPORTSBOOKS.has(rawBook) ? rawBook : 'auto';
+    const sport: 'football' | 'basketball' = body.sport === 'basketball' ? 'basketball' : 'football';
+
+    if (!code || code.length < 3 || code.length > 32) {
+      return res.status(400).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'INVALID_CODE',
+        errorMessage: 'Enter a valid booking code (3–32 letters, numbers, or hyphens).',
+      });
+    }
+
+    if (code.startsWith('SP-') || sportsbook === 'surepredict') {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook: 'surepredict',
+        errorCode: 'USE_INTERNAL_FIRESTORE',
+        errorMessage: 'SurePredict share codes (SP-XXXX) are resolved directly from cloud storage.',
+      });
+    }
+
+    const cacheKey = `${sportsbook}:${sport}:${code}`;
+    const cached = bookingCodeCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < BOOKING_CACHE_TTL_MS) {
+      return res.status(200).json({ ...cached.payload, cached: true });
+    }
+
+    const apiKey = (process.env.BOOKING_CODE_API_KEY || '').trim();
+    const apiUrlRaw = (process.env.BOOKING_CODE_API_URL || '').trim();
+
+    if (!apiKey || !apiUrlRaw) {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'PROVIDER_NOT_CONFIGURED',
+        errorMessage:
+          'External sportsbook code lookup is not configured on this server yet. You can still load SurePredict share codes (SP-XXXX) or upload a winning slip screenshot in Remix mode.',
+      });
+    }
+
+    const safeBase = isSafeExternalLookupUrl(apiUrlRaw);
+    if (!safeBase) {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'PROVIDER_URL_INVALID',
+        errorMessage: 'The configured external booking-code provider URL is invalid.',
+      });
+    }
+
+    const endpoint = new URL(safeBase.toString());
+    endpoint.searchParams.set('code', code);
+    if (sportsbook !== 'auto') {
+      endpoint.searchParams.set('sportsbook', sportsbook);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await fetch(endpoint.toString(), {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          'x-api-key': apiKey,
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (upstreamRes.status === 404) {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'CODE_NOT_FOUND',
+        errorMessage: 'Booking code was not found or may have expired at kick-off.',
+      });
+    }
+    if (upstreamRes.status === 410) {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'CODE_EXPIRED',
+        errorMessage: 'This booking code has expired at kick-off and cannot be loaded.',
+      });
+    }
+    if (!upstreamRes.ok) {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'UPSTREAM_ERROR',
+        errorMessage: 'The booking-code lookup service is temporarily unavailable. Try uploading a slip screenshot in Remix instead.',
+      });
+    }
+
+    const data: any = await upstreamRes.json().catch(() => null);
+    if (!data || typeof data !== 'object') {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'INVALID_RESPONSE',
+        errorMessage: 'Could not read selections returned for that booking code.',
+      });
+    }
+
+    const rawSelections = Array.isArray(data.legs)
+      ? data.legs
+      : Array.isArray(data.selections)
+        ? data.selections
+        : Array.isArray(data.events)
+          ? data.events
+          : Array.isArray(data.matches)
+            ? data.matches
+            : [];
+
+    if (rawSelections.length === 0) {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: data.expired ? 'CODE_EXPIRED' : 'CODE_NOT_FOUND',
+        errorMessage: data.expired
+          ? 'This booking code has expired at kick-off.'
+          : 'No selections were found for that booking code.',
+      });
+    }
+
+    const rawTotal = Number(data.totalOdds ?? data.odds ?? data.combinedOdds);
+    const explicitTotal =
+      Number.isFinite(rawTotal) && rawTotal >= 1.05 && rawTotal <= 10000
+        ? Number(rawTotal.toFixed(2))
+        : null;
+    const bookLabel = String(data.sportsbookLabel || data.sportsbook || sportsbook).slice(0, 60);
+
+    const normalized = buildNormalizedPatternFromLegs(
+      rawSelections,
+      'booking_code',
+      `${bookLabel} (${code})`,
+      explicitTotal,
+      sport,
+    );
+
+    if (!normalized.remixPattern) {
+      return res.status(200).json({
+        ok: false,
+        code,
+        sportsbook,
+        errorCode: 'UNSUPPORTED_MARKET',
+        errorMessage: 'This booking code contains only unsupported markets (e.g., corners, cards, or handicaps).',
+      });
+    }
+
+    const payload = {
+      ok: true,
+      code,
+      sportsbook,
+      sourceLabel: `${bookLabel} (${code})`,
+      totalOdds: normalized.blueprint.totalOdds,
+      legCount: normalized.remixPattern.legCount,
+      oddsNote: 'Live odds may have moved since this booking code was created.',
+      detectedMarkets: normalized.remixPattern.allowedMarketStyles,
+      legs: normalized.legs,
+      blueprint: normalized.blueprint,
+      remixPattern: normalized.remixPattern,
+      sport,
+    };
+
+    setBoundedCache(bookingCodeCache, BOOKING_CACHE_MAX, cacheKey, payload);
+    return res.status(200).json(payload);
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError' || String(err?.message || '').toLowerCase().includes('abort');
+    console.warn('[POST /api/codes/lookup] Error:', err?.message || err);
+    if (!res.headersSent) {
+      return res.status(200).json({
+        ok: false,
+        code: normalizeBookingCode(req.body?.code),
+        sportsbook: 'auto',
+        errorCode: isAbort ? 'TIMEOUT' : 'UPSTREAM_ERROR',
+        errorMessage: isAbort
+          ? 'Booking-code lookup timed out. Please retry in a moment.'
+          : 'Unable to look up that booking code right now. You can upload a slip screenshot in Remix instead.',
+      });
     }
   }
 });
@@ -3547,16 +3420,17 @@ app.post('/api/ticket/generate', (req, res) => {
           : body.ticketMode === 'remix'
             ? 'remix'
             : 'combined';
-    const isMaxSuccessMode = ticketMode === 'auto-surest' || ticketMode === 'remix';
+    const isMaxSuccessMode = ticketMode === 'auto-surest';
     const rawRate = Number(body.targetSuccessRate ?? body.minSuccessRate);
     const requestedSuccessRate = isMaxSuccessMode
       ? 0
-      : Number.isFinite(rawRate)
-        ? Math.max(20, Math.min(97, rawRate))
-        : 70;
+      : ticketMode === 'remix'
+        ? REMIX_MIN_CONFIDENCE_PCT
+        : Number.isFinite(rawRate)
+          ? Math.max(20, Math.min(97, rawRate))
+          : 70;
     const rawTargetOdds = Number(body.targetOdds);
     const safeTargetOdds = Number.isFinite(rawTargetOdds) ? Math.max(1.1, Math.min(5000, rawTargetOdds)) : 2.0;
-    const remixPattern = ticketMode === 'remix' ? sanitizeRemixPattern(body.remixPattern) : null;
 
     const ticketReq: GameTicketRequest = {
       ticketMode,
@@ -3574,7 +3448,7 @@ app.post('/api/ticket/generate', (req, res) => {
       variationSeed: Number.isFinite(Number(body.variationSeed)) ? Math.max(0, Number(body.variationSeed)) : 0,
       excludedMatchIds: Array.isArray(body.excludedMatchIds) ? body.excludedMatchIds.map(String) : [],
       excludedSelectionIds: Array.isArray(body.excludedSelectionIds) ? body.excludedSelectionIds.map(String) : [],
-      remixPattern,
+      remixPattern: ticketMode === 'remix' ? sanitizeRemixPattern(body.remixPattern) : null,
     };
     const expanded = getExpandedMatchesForTickets();
     const ticket = buildGameTicket(expanded, lagosToday, ticketReq);
@@ -3606,23 +3480,17 @@ app.post('/api/ticket/swap-leg', (req, res) => {
           : body.ticketMode === 'remix'
             ? 'remix'
             : 'combined';
-    const isRemix = ticketMode === 'remix';
-    const isAutoSurest = ticketMode === 'auto-surest' || isRemix;
-    const remixPattern = isRemix ? sanitizeRemixPattern(body.remixPattern) : null;
-    const swapMarketStyle = isRemix
-      ? normalizeRemixMarketStyle({ marketStyle: typeof body.swapMarketStyle === 'string' ? body.swapMarketStyle : null })
+    const isAutoSurest = ticketMode === 'auto-surest';
+    const isRemixMode = ticketMode === 'remix';
+    const remixPattern = isRemixMode ? sanitizeRemixPattern(body.remixPattern) : null;
+    const allowedRemixSet = remixPattern
+      ? new Set<RemixMarketStyle>(remixPattern.allowedMarketStyles.filter((st) => !isHardBlockedRemixStyle(st)))
       : null;
-    const allowedRemixStyles = remixPattern
-      ? new Set<RemixMarketStyle>(remixPattern.allowedMarketStyles)
-      : swapMarketStyle
-        ? new Set<RemixMarketStyle>([swapMarketStyle])
-        : null;
-    const minSuccessRate = isRemix
-      ? swapMarketStyle
-        ? getRemixConfidenceFloor(swapMarketStyle)
-        : 68
-      : isAutoSurest
-        ? 20
+    const remixFloor = isRemixMode ? getRemixConfidenceFloor(remixPattern) : REMIX_MIN_CONFIDENCE_PCT;
+    const minSuccessRate = isAutoSurest
+      ? 20
+      : isRemixMode
+        ? remixFloor
         : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
     const scheduleScope = normalizeScheduleScope(body.scheduleScope, lagosToday, body.dates);
     const targetDates = resolveScheduleScopeTargetDates(scheduleScope, lagosToday, body.dates);
@@ -3638,35 +3506,34 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     if (matchId) excludedMatchIds.add(matchId);
 
     const expanded = getExpandedMatchesForTickets();
-    const candidates: { match: NormalizedMatch; sel: OddsSelection; style: RemixMarketStyle | null; score: number }[] = [];
+    const candidates: { match: NormalizedMatch; sel: OddsSelection; score: number; style?: RemixMarketStyle }[] = [];
 
     for (const { match, selections } of expanded) {
       if (targetDateSet && !targetDateSet.has(match.date)) continue;
       if (!matchesCompetitionFilter(match, compFilter)) continue;
       if (excludedMatchIds.has(match.id)) continue;
-      if (remixPattern?.originalMatches.length && isSameFixtureAsOriginal(match, remixPattern.originalMatches)) continue;
+      if (isRemixMode && remixPattern && isSameFixtureAsOriginal(match.homeTeam, match.awayTeam, remixPattern.originalMatches)) {
+        continue;
+      }
 
       for (const s of selections) {
         if (excludedSelectionIds.has(s.id)) continue;
         if (isCombinedOutcomeSelection(s, match)) continue;
-        const style = classifySelectionMarketStyle(s, 'football');
-        if (isRemix && allowedRemixStyles) {
-          if (!style) continue;
-          if (swapMarketStyle && style !== swapMarketStyle) continue;
-          if (!swapMarketStyle && !allowedRemixStyles.has(style)) continue;
-          if (s.estimatedProb < getRemixConfidenceFloor(style)) continue;
-        } else if (s.estimatedProb < minSuccessRate) {
-          continue;
+        if (s.estimatedProb < minSuccessRate) continue;
+        let style: RemixMarketStyle | undefined;
+        if (isRemixMode) {
+          style = classifySelectionMarketStyle(s.marketLabel, s.selectionLabel, 'football');
+          if (isHardBlockedRemixStyle(style) || (allowedRemixSet && !allowedRemixSet.has(style))) continue;
         }
-        const oddsDiff = Math.abs(Math.log(s.decimalOdds) - Math.log(targetLegOdds));
+        const oddsDiff = Math.abs(Math.log(Math.max(1.03, s.decimalOdds)) - Math.log(targetLegOdds));
         const score = isAutoSurest
           ? -s.estimatedProb * 0.04 + oddsDiff * 0.35
           : oddsDiff + (minSuccessRate >= 70 ? -s.estimatedProb * 0.004 : 0);
         candidates.push({
           match,
           sel: s,
-          style,
           score,
+          style,
         });
       }
     }
@@ -3675,8 +3542,8 @@ app.post('/api/ticket/swap-leg', (req, res) => {
     const pick = candidates[0];
     if (!pick) {
       return res.status(404).json({
-        error: isRemix && allowedRemixStyles
-          ? `No other high-confidence (68%+) game matches ${swapMarketStyle ? formatRemixMarketStyleLabel(swapMarketStyle) : 'your slip\'s exact markets'} for this date filter.`
+        error: isRemixMode
+          ? `No alternative ${remixFloor}%+ fixture matched your locked Remix markets.`
           : isAutoSurest
             ? 'No alternative qualifying selection is available for this schedule filter.'
             : 'No alternative qualifying selection is available for this success rate and schedule filter.',
@@ -3708,19 +3575,18 @@ app.post('/api/ticket/swap-leg', (req, res) => {
         probabilityPct: pick.sel.estimatedProb,
         provider: pick.sel.provider,
         isLiveOdds: pick.sel.isLiveOdds,
-        ...(isRemix && pick.style
-          ? {
-              mirroredMarketStyle: pick.style,
-              mirroredMarketLabel: formatRemixMarketStyleLabel(pick.style),
-              whyProbability: appendRemixPatternExplanation(
+        whyProbability:
+          isRemixMode && pick.style
+            ? appendRemixPatternExplanation(
                 pick.sel.whyProbability,
                 pick.style,
-                targetLegOdds,
+                pick.sel.estimatedProb,
                 pick.sel.decimalOdds,
-                pick.sel.estimatedProb
-              ),
-            }
-          : { whyProbability: pick.sel.whyProbability }),
+                remixFloor
+              )
+            : pick.sel.whyProbability,
+        mirroredMarketStyle: pick.style,
+        mirroredMarketLabel: pick.style ? formatRemixMarketStyleLabel(pick.style) : undefined,
       },
     });
   } catch (err: any) {
@@ -4126,11 +3992,13 @@ app.post('/api/basketball/ticket/generate', async (req, res) => {
             : 'combined';
     const rawRate = Number(body.targetSuccessRate ?? body.minSuccessRate);
     const requestedRate =
-      ticketMode === 'auto-surest' || ticketMode === 'remix'
+      ticketMode === 'auto-surest'
         ? 0
-        : Number.isFinite(rawRate)
-          ? Math.max(20, Math.min(97, rawRate))
-          : 70;
+        : ticketMode === 'remix'
+          ? REMIX_MIN_CONFIDENCE_PCT
+          : Number.isFinite(rawRate)
+            ? Math.max(20, Math.min(97, rawRate))
+            : 70;
     const rawOdds = Number(body.targetOdds);
     const safeOdds = Number.isFinite(rawOdds) ? Math.max(1.1, Math.min(5000, rawOdds)) : 2.0;
 
@@ -4185,16 +4053,17 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
           : body.ticketMode === 'remix'
             ? 'remix'
             : 'combined';
-    const isRemix = ticketMode === 'remix';
-    const isAutoSurest = ticketMode === 'auto-surest' || isRemix;
-    const remixPattern = isRemix ? sanitizeRemixPattern(body.remixPattern) : null;
-    const swapMarketStyle = isRemix
-      ? normalizeRemixMarketStyle({ marketStyle: typeof body.swapMarketStyle === 'string' ? body.swapMarketStyle : null })
+    const isAutoSurest = ticketMode === 'auto-surest';
+    const isRemixMode = ticketMode === 'remix';
+    const remixPattern = isRemixMode ? sanitizeRemixPattern(body.remixPattern) : null;
+    const allowedRemixSet = remixPattern
+      ? new Set<RemixMarketStyle>(remixPattern.allowedMarketStyles.filter((st) => !isHardBlockedRemixStyle(st)))
       : null;
-    const minSuccessRate = isRemix
-      ? 68
-      : isAutoSurest
-        ? 20
+    const remixFloor = isRemixMode ? getRemixConfidenceFloor(remixPattern) : REMIX_MIN_CONFIDENCE_PCT;
+    const minSuccessRate = isAutoSurest
+      ? 20
+      : isRemixMode
+        ? remixFloor
         : Math.max(20, Math.min(97, Number(body.targetSuccessRate ?? body.minSuccessRate) || 70));
     const scheduleScope = normalizeScheduleScope(body.scheduleScope, lagosToday, body.dates);
     const targetDates = resolveScheduleScopeTargetDates(scheduleScope, lagosToday, body.dates);
@@ -4209,26 +4078,31 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
     if (matchId) excludedMatchIds.add(matchId);
     if (currentSelectionId) excludedSelectionIds.add(currentSelectionId);
 
-    const candidates: { match: BasketballMatch; sel: OddsSelection; style: RemixMarketStyle | null; score: number }[] = [];
+    const candidates: { match: BasketballMatch; sel: OddsSelection; score: number; style?: RemixMarketStyle }[] = [];
     for (const match of basketballDatabase.matches) {
       if (match.status !== 'LIVE' && match.status !== 'UPCOMING') continue;
       if (targetDateSet && !targetDateSet.has(match.date)) continue;
       if (!matchesCompetitionFilter(match, compFilter)) continue;
       if (excludedMatchIds.has(match.id)) continue;
-      if (remixPattern?.originalMatches.length && isSameFixtureAsOriginal(match, remixPattern.originalMatches)) continue;
+      if (isRemixMode && remixPattern && isSameFixtureAsOriginal(match.homeTeam, match.awayTeam, remixPattern.originalMatches)) {
+        continue;
+      }
 
       const sels = generateBasketballSelections(match);
       for (const sel of sels) {
         if (excludedSelectionIds.has(sel.id)) continue;
         if (isCombinedOutcomeSelection(sel, match)) continue;
-        const style = classifySelectionMarketStyle(sel, 'basketball');
-        if (isRemix && swapMarketStyle && style !== swapMarketStyle) continue;
         if (sel.estimatedProb < minSuccessRate) continue;
-        const oddsDiff = Math.abs(Math.log(sel.decimalOdds) - Math.log(targetLegOdds));
+        let style: RemixMarketStyle | undefined;
+        if (isRemixMode) {
+          style = classifySelectionMarketStyle(sel.marketLabel, sel.selectionLabel, 'basketball');
+          if (isHardBlockedRemixStyle(style) || (allowedRemixSet && !allowedRemixSet.has(style))) continue;
+        }
+        const oddsDiff = Math.abs(Math.log(Math.max(1.03, sel.decimalOdds)) - Math.log(targetLegOdds));
         const score = isAutoSurest
           ? -sel.estimatedProb * 0.04 + oddsDiff * 0.35
           : oddsDiff + (minSuccessRate >= 70 ? -sel.estimatedProb * 0.004 : 0);
-        candidates.push({ match, sel, style, score });
+        candidates.push({ match, sel, score, style });
       }
     }
 
@@ -4236,8 +4110,8 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
     const pick = candidates[0];
     if (!pick) {
       return res.status(404).json({
-        error: isRemix && swapMarketStyle
-          ? `No other high-confidence (68%+) basketball game matches ${formatRemixMarketStyleLabel(swapMarketStyle)}.`
+        error: isRemixMode
+          ? `No alternative ${remixFloor}%+ basketball game matched your locked Remix markets.`
           : 'No alternative qualifying basketball game is available for this filter.',
       });
     }
@@ -4266,19 +4140,18 @@ app.post('/api/basketball/ticket/swap-leg', async (req, res) => {
         probabilityPct: pick.sel.estimatedProb,
         provider: pick.sel.provider,
         isLiveOdds: pick.sel.isLiveOdds,
-        ...(isRemix && pick.style
-          ? {
-              mirroredMarketStyle: pick.style,
-              mirroredMarketLabel: formatRemixMarketStyleLabel(pick.style),
-              whyProbability: appendRemixPatternExplanation(
+        whyProbability:
+          isRemixMode && pick.style
+            ? appendRemixPatternExplanation(
                 pick.sel.whyProbability,
                 pick.style,
-                targetLegOdds,
+                pick.sel.estimatedProb,
                 pick.sel.decimalOdds,
-                pick.sel.estimatedProb
-              ),
-            }
-          : { whyProbability: pick.sel.whyProbability }),
+                remixFloor
+              )
+            : pick.sel.whyProbability,
+        mirroredMarketStyle: pick.style,
+        mirroredMarketLabel: pick.style ? formatRemixMarketStyleLabel(pick.style) : undefined,
       },
     });
   } catch (err: any) {

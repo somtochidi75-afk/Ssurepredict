@@ -117,6 +117,24 @@
         "createdAt": { "type": "string", "maxLength": 64 }
       },
       "required": ["ticketId", "userId", "actualCombinedOdds", "legs"]
+    },
+    "ShareCode": {
+      "title": "ShareCode",
+      "description": "Public exact-code lookup document for sharing SurePredict tickets (SP-XXXX) without exposing user ownership",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 20 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "sport": { "type": "string", "enum": ["football", "basketball"] },
+        "ticketMode": { "type": "string", "maxLength": 32 },
+        "modeLabel": { "type": "string", "maxLength": 80 },
+        "actualCombinedOdds": { "type": "number" },
+        "legCount": { "type": "number" },
+        "allowedMarketStyles": { "type": "array" },
+        "legs": { "type": "array" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["code", "createdByUid", "sport", "actualCombinedOdds", "legCount", "legs", "createdAt"]
     }
   },
   "firestore": {
@@ -151,6 +169,10 @@
     "/saved_tickets/{ticketId}": {
       "schema": { "$ref": "#/entities/SavedTicket" },
       "description": "Saved user game tickets and slips"
+    },
+    "/share_codes/{code}": {
+      "schema": { "$ref": "#/entities/ShareCode" },
+      "description": "SurePredict share codes (SP-XXXX) for exact-code ticket loading and Remix handoff"
     }
   }
 }

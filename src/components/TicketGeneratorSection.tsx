@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import type { User } from 'firebase/auth';
 import {
   Activity,
@@ -25,9 +25,8 @@ import {
   ChevronUp,
   Smartphone,
   CloudOff,
-  Upload,
 } from 'lucide-react';
-import { saveUserTicket, deleteUserTicket, deleteAllUserTickets } from '../firebase';
+import { saveUserTicket, deleteUserTicket, deleteAllUserTickets, createShareCodeForTicket } from '../firebase';
 import { exportTicketAsPdf, exportTicketAsPng } from '../utils/ticketExport';
 import {
   evaluateTicketOutcome,
@@ -48,44 +47,13 @@ import {
   parseScheduleDates,
   toggleSelectedDate,
 } from '../utils/scheduleDates';
+import type { DecodedBookingSelection, RemixPattern } from '../utils/remixPattern';
 import CompetitionMultiSelect from './CompetitionMultiSelect';
 import CorrectScorePanel from './CorrectScorePanel';
-import {
-  formatRemixMarketStyleLabel,
-  type RemixMarketStyle,
-  type RemixPattern,
-} from '../utils/remixPattern';
-import { scanSlipImageLocally } from '../utils/localSlipOcr';
+import { BookingCodeDrawer } from './BookingCodeDrawer';
+import { RemixWorkspacePanel } from './RemixWorkspacePanel';
 
-const FOOTBALL_REMIX_MARKET_OPTIONS: RemixMarketStyle[] = [
-  'HOME_WIN',
-  'AWAY_WIN',
-  'DRAW',
-  'DOUBLE_CHANCE_1X',
-  'DOUBLE_CHANCE_X2',
-  'DOUBLE_CHANCE_12',
-  'EARLY_PAYOUT_1UP',
-  'EARLY_PAYOUT_2UP',
-  'DRAW_NO_BET',
-  'OVER_1_5',
-  'OVER_2_5',
-  'OVER_3_5',
-  'UNDER_2_5',
-  'UNDER_3_5',
-  'UNDER_4_5',
-  'BTTS_YES',
-  'BTTS_NO',
-];
-
-const BASKETBALL_REMIX_MARKET_OPTIONS: RemixMarketStyle[] = [
-  'MONEYLINE_HOME',
-  'MONEYLINE_AWAY',
-  'SPREAD',
-  'TOTAL_OVER',
-  'TOTAL_UNDER',
-];
-
-export type GeneratorMode = 'combined' | 'per-leg' | 'auto-surest' | 'remix' | 'correct-score';
+export type GeneratorMode = 'combined' | 'per-leg' | 'auto-surest' | 'correct-score' | 'remix';
 export type GeneratorSport = 'football' | 'basketball';
 
 export type ScheduleWindowScope = 'today' | 'tomorrow' | 'all' | string;
@@ -173,7 +141,7 @@ const AUTO_SUREST_QUICK_ODDS = ['1.5', '2', '3', '5', '10', '25'];
 
 function createInitialModeState(mode: GeneratorMode): ModeState {
   return {
-    targetOdds: mode === 'combined' ? '1.5' : mode === 'auto-surest' ? '2' : mode === 'remix' ? '3.5' : '3',
+    targetOdds: mode === 'combined' ? '1.5' : mode === 'auto-surest' ? '2' : '3',
     rate: 80,
     scope: 'today',
     competitions: [],
@@ -209,20 +177,16 @@ function dedupeTicketLegs(legs: any[]): any[] {
 
 function recalculateTicketForMode(legs: any[], baseTicket: any, mode: GeneratorMode, targetOddsStr: string, configuredRate: number) {
   const targetNum = Math.max(1.1, Number(targetOddsStr) || 2.0);
-  const isRemix = mode === 'remix';
   const isAutoSurest = mode === 'auto-surest';
-  const isMaxSuccess = isAutoSurest || isRemix;
-  const targetRate = isMaxSuccess
+  const targetRate = isAutoSurest
     ? 0
     : Number(baseTicket?.targetSuccessRate ?? baseTicket?.minSuccessRate ?? configuredRate) || 75;
   const modeLabel =
     mode === 'per-leg'
       ? 'Each-Leg Success'
-      : isRemix
-        ? 'Remix (Max Success Rate)'
-        : isAutoSurest
-          ? 'Target Odds Only (Auto-Surest)'
-          : 'Estimated Ticket Success';
+      : isAutoSurest
+        ? 'Target Odds Only (Auto-Surest)'
+        : 'Estimated Ticket Success';
 
   if (!legs || legs.length === 0) {
     return {
@@ -237,7 +201,7 @@ function recalculateTicketForMode(legs: any[], baseTicket: any, mode: GeneratorM
       targetSuccessRate: targetRate,
       legCount: 0,
       targetAchieved: false,
-      successRateAchieved: isMaxSuccess,
+      successRateAchieved: isAutoSurest,
       legs: [],
     };
   }
@@ -263,7 +227,7 @@ function recalculateTicketForMode(legs: any[], baseTicket: any, mode: GeneratorM
     targetSuccessRate: targetRate,
     legCount: legs.length,
     targetAchieved: Math.abs(actualCombinedOdds - targetNum) / targetNum <= 0.18,
-    successRateAchieved: isMaxSuccess
+    successRateAchieved: isAutoSurest
       ? true
       : mode === 'per-leg'
         ? minLegSuccessPct >= targetRate - 0.1
@@ -283,6 +247,15 @@ export default function TicketGeneratorSection({
 }: TicketGeneratorSectionProps) {
   const [activeSport, setActiveSport] = useState<GeneratorSport>('football');
   const [activeMode, setActiveMode] = useState<GeneratorMode>('combined');
+  const [bookingDrawerOpen, setBookingDrawerOpen] = useState(false);
+  const [pendingRemixPattern, setPendingRemixPattern] = useState<RemixPattern | null>(null);
+  const [pendingRemixNote, setPendingRemixNote] = useState<string | null>(null);
+  const [pendingRemixLegs, setPendingRemixLegs] = useState<DecodedBookingSelection[]>([]);
+  const [remixTicketCache, setRemixTicketCache] = useState<any | null>(() => {
+    const cached = loadActiveGeneratorTickets();
+    return cached.remix || null;
+  });
+  const [shareBusyMode, setShareBusyMode] = useState<GeneratorMode | null>(null);
 
   const [combinedState, setCombinedState] = useState<ModeState>(() => {
     const cached = loadActiveGeneratorTickets();
@@ -361,49 +334,6 @@ export default function TicketGeneratorSection({
     };
   });
 
-  const [remixState, setRemixState] = useState<ModeState>(() => {
-    const cached = loadActiveGeneratorTickets();
-    const ticket = cached['remix'] || null;
-    const base = createInitialModeState('remix');
-    if (ticket && Array.isArray(ticket.legs)) {
-      const uniqueLegs = dedupeTicketLegs(ticket.legs);
-      return {
-        ...base,
-        targetOdds: ticket.targetOdds ? String(ticket.targetOdds) : base.targetOdds,
-        ticket:
-          uniqueLegs.length !== ticket.legs.length
-            ? recalculateTicketForMode(
-                uniqueLegs,
-                ticket,
-                'remix',
-                String(ticket.targetOdds ?? base.targetOdds),
-                0
-              )
-            : ticket,
-      };
-    }
-    return {
-      ...base,
-      ticket,
-    };
-  });
-
-  // Slip image upload & OCR extraction state for Remix
-  const [remixPreviewUrl, setRemixPreviewUrl] = useState<string | null>(null);
-  const [remixFileName, setRemixFileName] = useState<string>('');
-  const [remixExtracting, setRemixExtracting] = useState(false);
-  const [remixScanProgress, setRemixScanProgress] = useState<number>(0);
-  const [remixScanStatus, setRemixScanStatus] = useState<string>('');
-  const [remixExtractError, setRemixExtractError] = useState<string | null>(null);
-  const [remixExtractErrorCode, setRemixExtractErrorCode] = useState<string | null>(null);
-  const [remixPartialOddsWarning, setRemixPartialOddsWarning] = useState<string | null>(null);
-  const [remixExtractNote, setRemixExtractNote] = useState<string | null>(null);
-  const [remixDetectedLegs, setRemixDetectedLegs] = useState<string>('');
-  const [remixDetectedMarkets, setRemixDetectedMarkets] = useState<string[]>([]);
-  const [remixPattern, setRemixPattern] = useState<RemixPattern | null>(null);
-  const [remixMarketToAdd, setRemixMarketToAdd] = useState<RemixMarketStyle>('DOUBLE_CHANCE_1X');
-  const remixScanRunIdRef = useRef(0);
-
   const [matchSnapshots, setMatchSnapshots] = useState<Record<string, MatchSettlementSnapshot>>({});
   const [checkingOutcomes, setCheckingOutcomes] = useState(false);
   const [confirmDeleteMode, setConfirmDeleteMode] = useState<GeneratorMode | null>(null);
@@ -425,9 +355,6 @@ export default function TicketGeneratorSection({
   );
   const [bballAutoSurestState, setBballAutoSurestState] = useState<ModeState>(() =>
     createInitialModeState('auto-surest')
-  );
-  const [bballRemixState, setBballRemixState] = useState<ModeState>(() =>
-    createInitialModeState('remix')
   );
   const [bballCompetitionsByScope, setBballCompetitionsByScope] = useState<
     Record<string, { id: string; name: string; count: number; region?: string }[]>
@@ -526,28 +453,22 @@ export default function TicketGeneratorSection({
           ? bballCombinedState
           : mode === 'per-leg'
             ? bballPerLegState
-            : mode === 'remix'
-              ? bballRemixState
-              : bballAutoSurestState;
+            : bballAutoSurestState;
       }
       return mode === 'combined'
         ? combinedState
         : mode === 'per-leg'
           ? perLegState
-          : mode === 'remix'
-            ? remixState
-            : autoSurestState;
+          : autoSurestState;
     },
     [
       activeSport,
       combinedState,
       perLegState,
       autoSurestState,
-      remixState,
       bballCombinedState,
       bballPerLegState,
       bballAutoSurestState,
-      bballRemixState,
     ]
   );
 
@@ -557,7 +478,6 @@ export default function TicketGeneratorSection({
         if (mode === 'combined') setBballCombinedState(updater);
         else if (mode === 'per-leg') setBballPerLegState(updater);
         else if (mode === 'auto-surest') setBballAutoSurestState(updater);
-        else if (mode === 'remix') setBballRemixState(updater);
         return;
       }
       if (mode === 'combined') {
@@ -566,8 +486,6 @@ export default function TicketGeneratorSection({
         setPerLegState(updater);
       } else if (mode === 'auto-surest') {
         setAutoSurestState(updater);
-      } else if (mode === 'remix') {
-        setRemixState(updater);
       }
     },
     [activeSport]
@@ -586,182 +504,15 @@ export default function TicketGeneratorSection({
     saveActiveGeneratorTicket('auto-surest', autoSurestState.ticket);
   }, [autoSurestState.ticket]);
 
-  useEffect(() => {
-    saveActiveGeneratorTicket('remix', remixState.ticket);
-  }, [remixState.ticket]);
-
-  const handleRemoveRemixImage = useCallback(() => {
-    remixScanRunIdRef.current += 1;
-    setRemixPreviewUrl((prev) => {
-      if (prev && prev.startsWith('blob:')) {
-        try {
-          URL.revokeObjectURL(prev);
-        } catch {
-          // ignore
-        }
-      }
-      return null;
-    });
-    setRemixFileName('');
-    setRemixExtracting(false);
-    setRemixScanProgress(0);
-    setRemixScanStatus('');
-    setRemixExtractError(null);
-    setRemixExtractErrorCode(null);
-    setRemixPartialOddsWarning(null);
-    setRemixExtractNote(null);
-    setRemixDetectedLegs('');
-    setRemixDetectedMarkets([]);
-    setRemixPattern(null);
-  }, []);
-
-  const remixMarketOptions = isBasketball
-    ? BASKETBALL_REMIX_MARKET_OPTIONS
-    : FOOTBALL_REMIX_MARKET_OPTIONS;
-  const activeRemixMarketToAdd = remixMarketOptions.includes(remixMarketToAdd)
-    ? remixMarketToAdd
-    : remixMarketOptions[0];
-
-  const handleAddManualRemixMarket = useCallback(() => {
-    const styleToAdd = activeRemixMarketToAdd;
-    const label = formatRemixMarketStyleLabel(styleToAdd);
-    setRemixDetectedMarkets((prev) => (prev.includes(label) ? prev : [...prev, label]));
-    setRemixPattern((prev) => {
-      const existingStyles = prev?.allowedMarketStyles ?? [];
-      if (existingStyles.includes(styleToAdd)) return prev;
-      return {
-        legs: prev?.legs ?? [],
-        allowedMarketStyles: [...existingStyles, styleToAdd],
-        originalMatches: prev?.originalMatches ?? [],
-        targetLegCount: prev?.targetLegCount ?? (remixDetectedLegs ? Number(remixDetectedLegs) || null : null),
-      };
-    });
-  }, [activeRemixMarketToAdd, remixDetectedLegs]);
-
-  const handleRemoveManualRemixMarket = useCallback((labelToRemove: string) => {
-    setRemixDetectedMarkets((prev) => prev.filter((item) => item !== labelToRemove));
-    setRemixPattern((prev) => {
-      if (!prev) return null;
-      const nextStyles = prev.allowedMarketStyles.filter(
-        (style) => formatRemixMarketStyleLabel(style) !== labelToRemove
-      );
-      const nextLegs = prev.legs.filter((leg) => leg.marketLabel !== labelToRemove);
-      if (nextStyles.length === 0) return null;
-      return {
-        ...prev,
-        allowedMarketStyles: nextStyles,
-        legs: nextLegs,
-      };
-    });
-  }, []);
-
-  const handleClearManualRemixMarkets = useCallback(() => {
-    setRemixDetectedMarkets([]);
-    setRemixPattern(null);
-  }, []);
-
-  const handleRemixImageUpload = useCallback(
-    async (file: File | null | undefined) => {
-      if (!file) return;
-      if (!file.type || !file.type.startsWith('image/')) {
-        setRemixExtractErrorCode('UNSUPPORTED_IMAGE_FORMAT');
-        setRemixExtractError('Please choose a valid image file (PNG, JPG, or WebP).');
-        return;
-      }
-      if (file.size > 15 * 1024 * 1024) {
-        setRemixExtractErrorCode('PAYLOAD_TOO_LARGE');
-        setRemixExtractError('Image is larger than 15 MB. Please pick a smaller screenshot or enter Target Total Odds manually.');
-        return;
-      }
-
-      const runId = ++remixScanRunIdRef.current;
-
-      setRemixPreviewUrl((prev) => {
-        if (prev && prev.startsWith('blob:')) {
-          try {
-            URL.revokeObjectURL(prev);
-          } catch {
-            // ignore
-          }
-        }
-        return URL.createObjectURL(file);
-      });
-      setRemixFileName(file.name);
-      setRemixExtracting(true);
-      setRemixScanProgress(5);
-      setRemixScanStatus('Preparing image…');
-      setRemixExtractError(null);
-      setRemixExtractErrorCode(null);
-      setRemixPartialOddsWarning(null);
-      setRemixExtractNote(null);
-      setRemixDetectedMarkets([]);
-      setRemixPattern(null);
-
-      try {
-        const result = await scanSlipImageLocally(file, activeSport, (pct, statusLabel) => {
-          if (remixScanRunIdRef.current !== runId) return;
-          setRemixScanProgress(pct);
-          setRemixScanStatus(statusLabel);
-        });
-
-        if (remixScanRunIdRef.current !== runId) return;
-
-        if (result.detectedMarkets.length > 0) {
-          setRemixDetectedMarkets(result.detectedMarkets);
-        }
-        if (result.remixPattern) {
-          setRemixPattern(result.remixPattern);
-        }
-        if (result.legCount) {
-          setRemixDetectedLegs(String(result.legCount));
-        }
-
-        if (result.totalOdds) {
-          const extractedOdds = String(result.totalOdds);
-          setRemixState((prev) => ({ ...prev, targetOdds: extractedOdds }));
-          setBballRemixState((prev) => ({ ...prev, targetOdds: extractedOdds }));
-        }
-
-        if (!result.readable) {
-          setRemixExtractErrorCode('LOCAL_OCR_LOW_TEXT');
-          setRemixExtractError(result.note);
-          return;
-        }
-
-        if (!result.totalOdds) {
-          // Non-blocking warning: keep all detected legs, locked markets, and user's current Target Total Odds intact
-          setRemixPartialOddsWarning(result.note);
-          return;
-        }
-
-        setRemixExtractNote(result.note);
-      } catch (err: any) {
-        if (remixScanRunIdRef.current !== runId) return;
-        setRemixExtractErrorCode('LOCAL_OCR_FAILED');
-        setRemixExtractError(
-          err?.message ||
-            'Could not scan this slip image on your device—please enter Target Total Odds and locked markets manually below.'
-        );
-      } finally {
-        if (remixScanRunIdRef.current === runId) {
-          setRemixExtracting(false);
-        }
-      }
-    },
-    [activeSport]
-  );
-
   const allTrackedMatchIds = useMemo(() => {
     const ids = new Set<string>();
     [
       combinedState.ticket,
       perLegState.ticket,
       autoSurestState.ticket,
-      remixState.ticket,
       bballCombinedState.ticket,
       bballPerLegState.ticket,
       bballAutoSurestState.ticket,
-      bballRemixState.ticket,
     ].forEach((t) => {
       if (t && Array.isArray(t.legs)) {
         t.legs.forEach((l: any) => {
@@ -774,11 +525,9 @@ export default function TicketGeneratorSection({
     combinedState.ticket,
     perLegState.ticket,
     autoSurestState.ticket,
-    remixState.ticket,
     bballCombinedState.ticket,
     bballPerLegState.ticket,
     bballAutoSurestState.ticket,
-    bballRemixState.ticket,
   ]);
 
   const matchIdsKey = allTrackedMatchIds.join(',');
@@ -815,7 +564,7 @@ export default function TicketGeneratorSection({
   }, [matchIdsKey, refreshTicketOutcomes]);
 
   const activeScope =
-    activeMode === 'correct-score'
+    activeMode === 'correct-score' || activeMode === 'remix'
       ? 'all'
       : getState(activeMode).scope;
   useEffect(() => {
@@ -836,11 +585,9 @@ export default function TicketGeneratorSection({
       }
     ) => {
       const current = getState(mode);
-      const isRemix = mode === 'remix';
       const isAutoSurest = mode === 'auto-surest';
-      const isMaxSuccess = isAutoSurest || isRemix;
       const nextTargetOddsStr = String(overrides?.targetOdds ?? current.targetOdds);
-      const nextRate = isMaxSuccess
+      const nextRate = isAutoSurest
         ? 0
         : Math.max(20, Math.min(97, Number(overrides?.rate ?? current.rate) || 75));
       const nextScope = overrides?.scope ?? current.scope;
@@ -854,7 +601,7 @@ export default function TicketGeneratorSection({
       patchState(mode, (prev) => ({
         ...prev,
         ...(overrides?.targetOdds !== undefined ? { targetOdds: String(overrides.targetOdds) } : {}),
-        ...(!isMaxSuccess && overrides?.rate !== undefined ? { rate: nextRate } : {}),
+        ...(!isAutoSurest && overrides?.rate !== undefined ? { rate: nextRate } : {}),
         ...(overrides?.scope !== undefined ? { scope: nextScope } : {}),
         ...(overrides?.competitions !== undefined ? { competitions: nextComps } : {}),
         loading: true,
@@ -865,17 +612,6 @@ export default function TicketGeneratorSection({
         const targetNum = Math.max(1.1, Number(nextTargetOddsStr) || 2.0);
         const lagosToday = getTodayIsoInTimezone('Africa/Lagos');
         const nextDates = parseScheduleDates(undefined, nextScope, lagosToday);
-        const parsedLegCount = Number(remixDetectedLegs);
-        const activeRemixPattern: RemixPattern | null =
-          isRemix && remixPattern
-            ? {
-                ...remixPattern,
-                targetLegCount:
-                  Number.isInteger(parsedLegCount) && parsedLegCount >= 1 && parsedLegCount <= 30
-                    ? parsedLegCount
-                    : remixPattern.targetLegCount,
-              }
-            : null;
         const result = await fetchJsonWithRetry(generateEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -891,14 +627,12 @@ export default function TicketGeneratorSection({
             competitions: nextComps,
             variationSeed: overrideSeed,
             excludedSelectionIds: excludeIds,
-            ...(activeRemixPattern ? { remixPattern: activeRemixPattern } : {}),
           }),
         });
         const uniqueLegs = Array.isArray(result?.legs) ? dedupeTicketLegs(result.legs) : [];
         patchState(mode, (prev) => ({
           ...prev,
           variationSeed: overrideSeed,
-          expandedWhyLegId: isRemix && uniqueLegs.length > 0 ? uniqueLegs[0].selectionId : prev.expandedWhyLegId,
           ticket: {
             ...result,
             sport: activeSport,
@@ -909,11 +643,9 @@ export default function TicketGeneratorSection({
               result?.modeLabel ||
               (mode === 'per-leg'
                 ? 'Each-Leg Success'
-                : isRemix
-                  ? 'Remix (Max Success Rate)'
-                  : isAutoSurest
-                    ? 'Target Odds Only (Auto-Surest)'
-                    : 'Estimated Ticket Success'),
+                : isAutoSurest
+                  ? 'Target Odds Only (Auto-Surest)'
+                  : 'Estimated Ticket Success'),
           },
           loading: false,
         }));
@@ -925,7 +657,7 @@ export default function TicketGeneratorSection({
         }));
       }
     },
-    [activeSport, getState, patchState, fetchJsonWithRetry, remixPattern, remixDetectedLegs]
+    [activeSport, getState, patchState, fetchJsonWithRetry]
   );
 
   const handleRegenerateForMode = useCallback(
@@ -959,7 +691,7 @@ export default function TicketGeneratorSection({
         );
 
         const swapFloor =
-          mode === 'auto-surest' || mode === 'remix'
+          mode === 'auto-surest'
             ? 20
             : mode === 'per-leg'
               ? current.rate
@@ -983,17 +715,13 @@ export default function TicketGeneratorSection({
             currentSelectionId: legToSwap.selectionId,
             currentOdds: legToSwap.decimalOdds,
             minSuccessRate: swapFloor,
-            targetSuccessRate: mode === 'auto-surest' || mode === 'remix' ? 0 : current.rate,
+            targetSuccessRate: mode === 'auto-surest' ? 0 : current.rate,
             scheduleScope: current.scope,
             ...(swapDates.length > 0 ? { dates: swapDates } : {}),
             competition: current.competitions.length > 0 ? current.competitions.join(',') : 'ALL',
             competitions: current.competitions,
             excludedMatchIds: currentTicketMatchIds,
             excludedSelectionIds: [legToSwap.selectionId],
-            ...(mode === 'remix' && remixPattern ? { remixPattern } : {}),
-            ...(mode === 'remix' && legToSwap.mirroredMarketStyle
-              ? { swapMarketStyle: legToSwap.mirroredMarketStyle }
-              : {}),
           }),
         });
 
@@ -1035,7 +763,7 @@ export default function TicketGeneratorSection({
         }));
       }
     },
-    [activeSport, getState, patchState, fetchJsonWithRetry, remixPattern]
+    [activeSport, getState, patchState, fetchJsonWithRetry]
   );
 
   const handleRemoveLegForMode = useCallback(
@@ -1059,16 +787,14 @@ export default function TicketGeneratorSection({
       const modeLabel =
         mode === 'per-leg'
           ? 'Each-Leg Success'
-          : mode === 'remix'
-            ? 'Remix (Max Success Rate)'
-            : mode === 'auto-surest'
-              ? 'Target Odds Only (Auto-Surest)'
-              : 'Estimated Ticket Success';
+          : mode === 'auto-surest'
+            ? 'Target Odds Only (Auto-Surest)'
+            : 'Estimated Ticket Success';
       const payload = {
         ...current.ticket,
         ticketMode: mode,
         modeLabel,
-        targetSuccessRate: mode === 'auto-surest' || mode === 'remix' ? 0 : (current.ticket.targetSuccessRate ?? current.rate),
+        targetSuccessRate: mode === 'auto-surest' ? 0 : (current.ticket.targetSuccessRate ?? current.rate),
         minLegSuccessPct: current.ticket.minLegSuccessPct,
       };
 
@@ -1143,7 +869,6 @@ export default function TicketGeneratorSection({
         setCombinedState((prev) => ({ ...prev, ticket: null, error: null, saveFeedback: null }));
         setPerLegState((prev) => ({ ...prev, ticket: null, error: null, saveFeedback: null }));
         setAutoSurestState((prev) => ({ ...prev, ticket: null, error: null, saveFeedback: null }));
-        setRemixState((prev) => ({ ...prev, ticket: null, error: null, saveFeedback: null }));
 
         if (deleteCloud && currentUser) {
           const count = await deleteAllUserTickets(currentUser.uid);
@@ -1167,32 +892,26 @@ export default function TicketGeneratorSection({
 
   const renderModeWorkspace = (mode: GeneratorMode) => {
     const isPerLeg = mode === 'per-leg';
-    const isRemix = mode === 'remix';
     const isAutoSurest = mode === 'auto-surest';
-    const isMaxSuccess = isAutoSurest || isRemix;
     const state = getState(mode);
     const quickRates = isPerLeg ? PER_LEG_QUICK_RATES : COMBINED_QUICK_RATES;
-    const quickOdds = isMaxSuccess
+    const quickOdds = isAutoSurest
       ? AUTO_SUREST_QUICK_ODDS
       : isPerLeg
         ? PER_LEG_QUICK_ODDS
         : COMBINED_QUICK_ODDS;
     const minSlider = isPerLeg ? 40 : 30;
     const maxSlider = 95;
-    const modeTitle = isRemix
-      ? 'Remix Slip Generator'
-      : isAutoSurest
-        ? 'Target Odds Only (Auto-Surest)'
-        : isPerLeg
-          ? 'Each-Leg Success Rate Generator'
-          : 'Estimated Ticket Success Rate Generator';
-    const modeBadgeLabel = isRemix
-      ? 'Remix'
-      : isAutoSurest
-        ? 'Auto-Surest'
-        : isPerLeg
-          ? 'Each-Leg Success'
-          : 'Estimated Ticket Success';
+    const modeTitle = isAutoSurest
+      ? 'Target Odds Only (Auto-Surest)'
+      : isPerLeg
+        ? 'Each-Leg Success Rate Generator'
+        : 'Estimated Ticket Success Rate Generator';
+    const modeBadgeLabel = isAutoSurest
+      ? 'Auto-Surest'
+      : isPerLeg
+        ? 'Each-Leg Success'
+        : 'Estimated Ticket Success';
 
     const fallbackRate =
       state.ticket?.suggestedLowerRate ?? (state.rate > 55 ? Math.max(50, state.rate - 10) : 50);
@@ -1263,269 +982,53 @@ export default function TicketGeneratorSection({
         {/* Left Column: Independent Configuration Controls */}
         <div
           className={`lg:col-span-5 bg-zinc-900/80 rounded-2xl p-6 space-y-5 border ${
-            isRemix
-              ? 'border-fuchsia-500/35'
-              : isAutoSurest
-                ? 'border-cyan-500/35'
-                : isPerLeg
-                  ? 'border-indigo-500/35'
-                  : 'border-emerald-500/30'
+            isAutoSurest
+              ? 'border-cyan-500/35'
+              : isPerLeg
+                ? 'border-indigo-500/35'
+                : 'border-emerald-500/30'
           }`}
         >
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3
                 className={`text-sm font-bold uppercase tracking-wider flex items-center gap-2 ${
-                  isRemix
-                    ? 'text-fuchsia-400'
-                    : isAutoSurest
-                      ? 'text-cyan-400'
-                      : isPerLeg
-                        ? 'text-indigo-400'
-                        : 'text-emerald-400'
+                  isAutoSurest
+                    ? 'text-cyan-400'
+                    : isPerLeg
+                      ? 'text-indigo-400'
+                      : 'text-emerald-400'
                 }`}
               >
-                {isRemix ? <Upload className="w-4 h-4" /> : <SlidersHorizontal className="w-4 h-4" />}
+                <SlidersHorizontal className="w-4 h-4" />
                 <span>{modeTitle}</span>
               </h3>
               <p className="text-[11px] text-zinc-400 mt-1">
-                {isRemix
-                  ? "Upload a winning slip image — we'll extract its odds and rebuild a new slip with max success rate using your selected dates."
-                  : isAutoSurest
-                    ? "Enter your target odds — we'll pick the surest qualifying outcomes automatically."
-                    : isPerLeg
-                      ? 'Every single match leg must individually satisfy your minimum per-leg success rate.'
-                      : 'Builds a combined accumulator whose overall ticket probability aligns with your chosen target.'}
+                {isAutoSurest
+                  ? "Enter your target odds — we'll pick the surest qualifying outcomes automatically."
+                  : isPerLeg
+                    ? 'Every single match leg must individually satisfy your minimum per-leg success rate.'
+                    : 'Builds a combined accumulator whose overall ticket probability aligns with your chosen target.'}
               </p>
             </div>
             <span
               className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider border ${
-                isRemix
-                  ? 'bg-fuchsia-500/15 border-fuchsia-500/40 text-fuchsia-300'
-                  : isAutoSurest
-                    ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                    : isPerLeg
-                      ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
-                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                isAutoSurest
+                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                  : isPerLeg
+                    ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
+                    : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
               }`}
             >
-              {isRemix ? 'Max Success' : isAutoSurest ? 'Auto-Surest' : isPerLeg ? 'Per-Leg Target' : 'Overall Target'}
+              {isAutoSurest ? 'Auto-Surest' : isPerLeg ? 'Per-Leg Target' : 'Overall Target'}
             </span>
           </div>
 
-          {/* Remix Slip Image Uploader */}
-          {isRemix && (
-            <div className="space-y-3 rounded-xl bg-zinc-950/80 border border-zinc-800 p-4">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-semibold text-zinc-200">
-                  1. Upload Winning Slip Image
-                </label>
-                <span className="text-[10px] text-fuchsia-300 font-semibold">On-device OCR</span>
-              </div>
-
-              {remixPreviewUrl ? (
-                <div className="flex items-start gap-3">
-                  <img
-                    src={remixPreviewUrl}
-                    alt="Uploaded slip preview"
-                    className="w-20 h-24 object-cover rounded-lg border border-zinc-700 bg-zinc-900 shrink-0"
-                  />
-                  <div className="flex-1 min-w-0 space-y-2">
-                    <div className="text-xs text-zinc-300 font-medium truncate">
-                      {remixFileName || 'Slip image'}
-                    </div>
-                    {remixExtracting ? (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-fuchsia-300">
-                          <span className="inline-flex items-center gap-1.5 truncate">
-                            <Activity className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            <span className="truncate">{remixScanStatus || 'Scanning slip locally…'}</span>
-                          </span>
-                          <span className="font-mono font-bold text-fuchsia-200 shrink-0">
-                            {remixScanProgress}%
-                          </span>
-                        </div>
-                        <div className="w-full h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-gradient-to-r from-fuchsia-500 to-indigo-400 transition-all duration-200"
-                            style={{ width: `${Math.max(4, Math.min(100, remixScanProgress))}%` }}
-                          />
-                        </div>
-                      </div>
-                    ) : remixExtractNote ? (
-                      <div className="text-[11px] text-emerald-300 leading-snug">{remixExtractNote}</div>
-                    ) : null}
-                    <div className="flex items-center gap-2 pt-0.5">
-                      <label className="cursor-pointer px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-semibold transition">
-                        Replace
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="sr-only"
-                          onChange={(e) => {
-                            const f = e.target.files?.[0];
-                            e.target.value = '';
-                            handleRemixImageUpload(f);
-                          }}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={handleRemoveRemixImage}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-[11px] font-semibold transition"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Remove</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <label className="flex flex-col items-center justify-center gap-1.5 py-5 px-3 rounded-xl border border-dashed border-fuchsia-500/40 bg-fuchsia-500/5 hover:bg-fuchsia-500/10 cursor-pointer transition text-center">
-                  <Upload className="w-5 h-5 text-fuchsia-400" />
-                  <span className="text-xs font-semibold text-fuchsia-200">
-                    Tap to upload slip screenshot
-                  </span>
-                  <span className="text-[10px] text-zinc-400">
-                    PNG, JPG, or WebP — scanned locally on your device (no API key needed)
-                  </span>
-                  <input
-                    type="file"
-                    accept="image/*"
-                    className="sr-only"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      e.target.value = '';
-                      handleRemixImageUpload(f);
-                    }}
-                  />
-                </label>
-              )}
-
-              {remixPartialOddsWarning && !remixExtractError && (
-                <div
-                  role="status"
-                  className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-amber-200 text-[11px] flex items-start gap-2"
-                >
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-400 mt-0.5" />
-                  <p className="text-amber-200/95 leading-snug break-words">{remixPartialOddsWarning}</p>
-                </div>
-              )}
-
-              {remixExtractError && (
-                <div
-                  role="alert"
-                  className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-amber-200 text-[11px] flex items-start gap-2"
-                >
-                  <AlertCircle className="w-3.5 h-3.5 shrink-0 text-amber-400 mt-0.5" />
-                  <div className="space-y-1 min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-semibold text-amber-100">Extraction failed</span>
-                      {remixExtractErrorCode && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 font-mono text-[10px] font-bold text-amber-300">
-                          {remixExtractErrorCode}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-amber-200/95 leading-snug break-words">{remixExtractError}</p>
-                  </div>
-                </div>
-              )}
-
-              <div className="space-y-2 pt-2 border-t border-zinc-800/80">
-                <div className="flex items-center justify-between gap-2 text-[10px]">
-                  <span className="font-bold uppercase tracking-wider text-fuchsia-300">
-                    Locked Slip Markets (exact match only)
-                  </span>
-                  {remixDetectedMarkets.length > 0 ? (
-                    <button
-                      type="button"
-                      onClick={handleClearManualRemixMarkets}
-                      className="text-zinc-400 hover:text-rose-300 transition font-semibold"
-                    >
-                      Clear
-                    </button>
-                  ) : (
-                    <span className="text-zinc-500">Optional manual lock</span>
-                  )}
-                </div>
-
-                {remixDetectedMarkets.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {remixDetectedMarkets.map((mkt, idx) => (
-                      <span
-                        key={`${mkt}-${idx}`}
-                        className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-md bg-fuchsia-500/10 border border-fuchsia-500/35 text-[10px] font-semibold text-fuchsia-200"
-                      >
-                        <span>{mkt}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveManualRemixMarket(mkt)}
-                          aria-label={`Remove ${mkt}`}
-                          className="w-3.5 h-3.5 rounded hover:bg-fuchsia-500/30 text-fuchsia-300 hover:text-white inline-flex items-center justify-center transition"
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-[10px] text-zinc-500">
-                    No markets locked yet — lock exact markets manually below or upload a slip screenshot.
-                  </p>
-                )}
-
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={activeRemixMarketToAdd}
-                    onChange={(e) => setRemixMarketToAdd(e.target.value as RemixMarketStyle)}
-                    aria-label="Select locked market style"
-                    className="flex-1 min-w-0 bg-zinc-900 border border-zinc-700/80 rounded-lg px-2 py-1.5 text-[11px] text-zinc-100 focus:outline-none focus:border-fuchsia-500"
-                  >
-                    {remixMarketOptions.map((style) => (
-                      <option key={style} value={style}>
-                        {formatRemixMarketStyleLabel(style)}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={handleAddManualRemixMarket}
-                    className="px-2.5 py-1.5 rounded-lg bg-fuchsia-500/20 hover:bg-fuchsia-500/30 border border-fuchsia-500/40 text-fuchsia-200 text-[11px] font-semibold transition shrink-0"
-                  >
-                    Add
-                  </button>
-                </div>
-
-                {remixPattern && remixPattern.legs.length > 0 && (
-                  <div className="text-[10px] text-zinc-400 space-y-1 pt-0.5">
-                    {remixPattern.legs.slice(0, 6).map((leg, i) => (
-                      <div key={`${leg.marketStyle}-${i}`} className="flex items-center justify-between gap-2 truncate">
-                        <span className="truncate">
-                          {i + 1}. {leg.marketLabel}
-                          {leg.originalMatch ? ` (${leg.originalMatch})` : ''}
-                        </span>
-                        {leg.decimalOdds !== null && (
-                          <span className="font-mono text-zinc-300 shrink-0">{leg.decimalOdds.toFixed(2)}x</span>
-                        )}
-                      </div>
-                    ))}
-                    {remixPattern.legs.length > 6 && (
-                      <div className="text-zinc-500">+{remixPattern.legs.length - 6} more legs locked</div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* 1. Target Total Odds (editable fallback in Remix mode) */}
+          {/* 1. Target Total Odds */}
           <div className="space-y-2.5">
             <label className="text-xs font-semibold text-zinc-300 flex items-center justify-between">
-              <span>{isRemix ? '2. Target Total Odds (Editable)' : '1. Target Total Odds'}</span>
-              <span className="text-[11px] text-zinc-500">
-                {isRemix ? 'Confirm or tweak' : 'Custom or Quick Preset'}
-              </span>
+              <span>1. Target Total Odds</span>
+              <span className="text-[11px] text-zinc-500">Custom or Quick Preset</span>
             </label>
             <div className="flex items-center gap-2">
               <div className="relative flex-1">
@@ -1539,33 +1042,15 @@ export default function TicketGeneratorSection({
                   placeholder="e.g. 3.50"
                   aria-label={`${modeTitle} Target Total Odds`}
                   className={`w-full bg-zinc-950 border border-zinc-800 rounded-xl px-4 py-2.5 text-sm font-mono font-bold text-white focus:outline-none ${
-                    isRemix
-                      ? 'focus:border-fuchsia-500'
-                      : isAutoSurest
-                        ? 'focus:border-cyan-500'
-                        : isPerLeg
-                          ? 'focus:border-indigo-500'
-                          : 'focus:border-emerald-500'
+                    isAutoSurest
+                      ? 'focus:border-cyan-500'
+                      : isPerLeg
+                        ? 'focus:border-indigo-500'
+                        : 'focus:border-emerald-500'
                   }`}
                 />
                 <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs text-zinc-500 font-mono">x</span>
               </div>
-              {isRemix && (
-                <div className="w-28 shrink-0">
-                  <input
-                    type="number"
-                    min={1}
-                    max={50}
-                    step={1}
-                    value={remixDetectedLegs}
-                    onChange={(e) => setRemixDetectedLegs(e.target.value)}
-                    placeholder="Legs (opt)"
-                    aria-label="Detected Leg Count"
-                    title="Optional detected leg count from slip"
-                    className="w-full bg-zinc-950 border border-zinc-800 focus:border-fuchsia-500 rounded-xl px-3 py-2.5 text-sm font-mono font-bold text-white focus:outline-none placeholder:text-zinc-600"
-                  />
-                </div>
-              )}
             </div>
             <div className="grid grid-cols-6 gap-1.5">
               {quickOdds.map((preset) => (
@@ -1575,13 +1060,11 @@ export default function TicketGeneratorSection({
                   onClick={() => patchState(mode, (prev) => ({ ...prev, targetOdds: preset }))}
                   className={`py-1.5 rounded-lg text-xs font-mono font-bold border transition ${
                     state.targetOdds === preset
-                      ? isRemix
-                        ? 'bg-fuchsia-500/20 border-fuchsia-500/50 text-fuchsia-300'
-                        : isAutoSurest
-                          ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
-                          : isPerLeg
-                            ? 'bg-indigo-500/20 border-indigo-500/50 text-indigo-300'
-                            : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                      ? isAutoSurest
+                        ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
+                        : isPerLeg
+                          ? 'bg-indigo-500/20 border-indigo-500/50 text-indigo-300'
+                          : 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
                       : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-white'
                   }`}
                 >
@@ -1591,8 +1074,8 @@ export default function TicketGeneratorSection({
             </div>
           </div>
 
-          {/* 2. Success Rate Control (hidden for Auto-Surest and Remix modes) */}
-          {!isMaxSuccess && (
+          {/* 2. Success Rate Control (hidden for Auto-Surest mode) */}
+          {!isAutoSurest && (
           <div className="space-y-3 pt-1">
             <div className="flex items-center justify-between gap-2">
               <label className="text-xs font-semibold text-zinc-300">
@@ -1800,15 +1283,13 @@ export default function TicketGeneratorSection({
             <button
               type="button"
               onClick={() => handleGenerateForMode(mode, 0, [])}
-              disabled={state.loading || (isRemix && remixExtracting)}
+              disabled={state.loading}
               className={`w-full flex items-center justify-center gap-2 py-3.5 rounded-xl font-extrabold text-sm shadow-lg transition disabled:opacity-60 ${
-                isRemix
-                  ? 'bg-gradient-to-r from-fuchsia-500 to-pink-500 hover:from-fuchsia-400 hover:to-pink-400 text-white shadow-fuchsia-500/20'
-                  : isAutoSurest
-                    ? 'bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-zinc-950 shadow-cyan-500/20'
-                    : isPerLeg
-                      ? 'bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 text-white shadow-indigo-500/20'
-                      : 'bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-zinc-950 shadow-emerald-500/20'
+                isAutoSurest
+                  ? 'bg-gradient-to-r from-cyan-500 to-sky-500 hover:from-cyan-400 hover:to-sky-400 text-zinc-950 shadow-cyan-500/20'
+                  : isPerLeg
+                    ? 'bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 text-white shadow-indigo-500/20'
+                    : 'bg-gradient-to-r from-emerald-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-zinc-950 shadow-emerald-500/20'
               }`}
             >
               {state.loading ? (
@@ -1820,13 +1301,11 @@ export default function TicketGeneratorSection({
                 <>
                   <Ticket className="w-4 h-4" />
                   <span>
-                    {isRemix
-                      ? 'Generate Remix Slip (Max Success)'
-                      : isAutoSurest
-                        ? 'Generate Auto-Surest Ticket'
-                        : isPerLeg
-                          ? 'Generate Each-Leg Ticket'
-                          : 'Generate Ticket'}
+                    {isAutoSurest
+                      ? 'Generate Auto-Surest Ticket'
+                      : isPerLeg
+                        ? 'Generate Each-Leg Ticket'
+                        : 'Generate Ticket'}
                   </span>
                 </>
               )}
@@ -1838,26 +1317,22 @@ export default function TicketGeneratorSection({
         <div className="lg:col-span-7">
           <div
             className={`bg-zinc-900/90 rounded-2xl overflow-hidden shadow-2xl border ${
-              isRemix
-                ? 'border-fuchsia-500/40'
-                : isAutoSurest
-                  ? 'border-cyan-500/40'
-                  : isPerLeg
-                    ? 'border-indigo-500/40'
-                    : 'border-emerald-500/35'
+              isAutoSurest
+                ? 'border-cyan-500/40'
+                : isPerLeg
+                  ? 'border-indigo-500/40'
+                  : 'border-emerald-500/35'
             }`}
           >
             <div className="px-6 py-4 bg-zinc-950/90 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 flex-wrap">
                 <Ticket
                   className={`w-5 h-5 ${
-                    isRemix
-                      ? 'text-fuchsia-400'
-                      : isAutoSurest
-                        ? 'text-cyan-400'
-                        : isPerLeg
-                          ? 'text-indigo-400'
-                          : 'text-emerald-400'
+                    isAutoSurest
+                      ? 'text-cyan-400'
+                      : isPerLeg
+                        ? 'text-indigo-400'
+                        : 'text-emerald-400'
                   }`}
                 />
                 <div>
@@ -1868,13 +1343,11 @@ export default function TicketGeneratorSection({
                     </h3>
                     <span
                       className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border ${
-                        isRemix
-                          ? 'bg-fuchsia-500/15 border-fuchsia-500/40 text-fuchsia-300'
-                          : isAutoSurest
-                            ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                            : isPerLeg
-                              ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
-                              : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        isAutoSurest
+                          ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                          : isPerLeg
+                            ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
+                            : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
                       }`}
                     >
                       {modeBadgeLabel}
@@ -1973,36 +1446,30 @@ export default function TicketGeneratorSection({
                 <div className="py-12 text-center space-y-3">
                   <div
                     className={`w-14 h-14 rounded-2xl border flex items-center justify-center mx-auto ${
-                      isRemix
-                        ? 'bg-fuchsia-500/10 border-fuchsia-500/30'
-                        : isAutoSurest
-                          ? 'bg-cyan-500/10 border-cyan-500/30'
-                          : isPerLeg
-                            ? 'bg-indigo-500/10 border-indigo-500/30'
-                            : 'bg-emerald-500/10 border-emerald-500/30'
+                      isAutoSurest
+                        ? 'bg-cyan-500/10 border-cyan-500/30'
+                        : isPerLeg
+                          ? 'bg-indigo-500/10 border-indigo-500/30'
+                          : 'bg-emerald-500/10 border-emerald-500/30'
                     }`}
                   >
                     <Sparkles
                       className={`w-6 h-6 ${
-                        isRemix
-                          ? 'text-fuchsia-400'
-                          : isAutoSurest
-                            ? 'text-cyan-400'
-                            : isPerLeg
-                              ? 'text-indigo-400'
-                              : 'text-emerald-400'
+                        isAutoSurest
+                          ? 'text-cyan-400'
+                          : isPerLeg
+                            ? 'text-indigo-400'
+                            : 'text-emerald-400'
                       }`}
                     />
                   </div>
                   <div className="text-sm font-bold text-white">Configure Parameters &amp; Generate Ticket</div>
                   <p className="text-xs text-zinc-400 max-w-md mx-auto">
-                    {isRemix
-                      ? 'Upload a winning slip image or enter target total odds, then click Generate Remix Slip.'
-                      : isAutoSurest
-                        ? "Enter your target odds — we'll pick the surest qualifying outcomes automatically."
-                        : isPerLeg
-                          ? `Select target odds and minimum per-leg success rate (${state.rate}%+ / leg), then click Generate.`
-                          : 'Select target odds and estimated ticket success threshold, then click Generate.'}
+                    {isAutoSurest
+                      ? "Enter your target odds — we'll pick the surest qualifying outcomes automatically."
+                      : isPerLeg
+                        ? `Select target odds and minimum per-leg success rate (${state.rate}%+ / leg), then click Generate.`
+                        : 'Select target odds and estimated ticket success threshold, then click Generate.'}
                   </p>
                 </div>
               ) : state.ticket.legs?.length === 0 ? (
@@ -2013,7 +1480,7 @@ export default function TicketGeneratorSection({
                     {state.ticket.note || 'No fixtures matched these exact criteria.'}
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                    {!isMaxSuccess && state.rate > 50 && (
+                    {!isAutoSurest && state.rate > 50 && (
                       <button
                         type="button"
                         onClick={handleLowerRate}
@@ -2054,17 +1521,15 @@ export default function TicketGeneratorSection({
                     </div>
                     <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3">
                       <div className="text-[10px] text-zinc-500 uppercase font-bold">
-                        {isMaxSuccess ? 'Selection Mode' : isPerLeg ? 'Per-Leg Min' : 'Target Ticket %'}
+                        {isAutoSurest ? 'Selection Mode' : isPerLeg ? 'Per-Leg Min' : 'Target Ticket %'}
                       </div>
                       <div className="text-xl font-mono font-extrabold text-white mt-0.5">
-                        {isRemix
-                          ? 'Remix Max'
-                          : isAutoSurest
-                            ? 'Auto-Surest'
-                            : `${state.ticket.targetSuccessRate ?? state.rate}%${isPerLeg ? '+' : ''}`}
+                        {isAutoSurest
+                          ? 'Auto-Surest'
+                          : `${state.ticket.targetSuccessRate ?? state.rate}%${isPerLeg ? '+' : ''}`}
                       </div>
                       <div className="text-[10px] text-cyan-400">
-                        {isMaxSuccess
+                        {isAutoSurest
                           ? `Avg leg: ${state.ticket.averageLegSuccessPct}%`
                           : isPerLeg
                             ? `Lowest: ${state.ticket.minLegSuccessPct}%`
@@ -2139,7 +1604,7 @@ export default function TicketGeneratorSection({
                             Switch to Upcoming Games
                           </button>
                         )}
-                        {!isMaxSuccess && state.ticket.suggestedLowerRate && state.ticket.suggestedLowerRate < state.rate && (
+                        {!isAutoSurest && state.ticket.suggestedLowerRate && state.ticket.suggestedLowerRate < state.rate && (
                           <button
                             type="button"
                             onClick={handleLowerRate}
@@ -2238,12 +1703,6 @@ export default function TicketGeneratorSection({
                                   <span>Meets {state.rate}%+</span>
                                 </span>
                               )}
-                              {isRemix && leg.mirroredMarketLabel && (
-                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-fuchsia-500/10 border border-fuchsia-500/30 text-[10px] font-bold text-fuchsia-300">
-                                  <CheckCircle2 className="w-3 h-3" />
-                                  <span>Mirrored: {leg.mirroredMarketLabel}</span>
-                                </span>
-                              )}
                             </div>
 
                             <div className="flex items-center gap-1.5">
@@ -2339,6 +1798,37 @@ export default function TicketGeneratorSection({
                       <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
+                          disabled={shareBusyMode === mode}
+                          onClick={async () => {
+                            if (!currentUser) {
+                              onRequireAuth();
+                              return;
+                            }
+                            setShareBusyMode(mode);
+                            try {
+                              const code = await createShareCodeForTicket(state.ticket, currentUser.uid, activeSport);
+                              try {
+                                await navigator.clipboard.writeText(code);
+                                patchState(mode, (prev) => ({ ...prev, saveFeedback: `Share code ${code} copied!` }));
+                              } catch {
+                                patchState(mode, (prev) => ({ ...prev, saveFeedback: `Share code: ${code}` }));
+                              }
+                              setTimeout(() => {
+                                patchState(mode, (prev) => ({ ...prev, saveFeedback: null }));
+                              }, 5000);
+                            } catch (err: any) {
+                              patchState(mode, (prev) => ({ ...prev, error: err?.message || 'Could not create share code.' }));
+                            } finally {
+                              setShareBusyMode(null);
+                            }
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-bold transition disabled:opacity-50"
+                        >
+                          <Ticket className="w-3.5 h-3.5" />
+                          <span>{shareBusyMode === mode ? 'Creating…' : 'Share Code'}</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => handleSaveTicketForMode(mode, false)}
                           className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold transition"
                         >
@@ -2399,16 +1889,14 @@ export default function TicketGeneratorSection({
                         <button
                           type="button"
                           onClick={() => {
-                            const targetRate = isMaxSuccess
+                            const targetRate = isAutoSurest
                               ? 0
                               : (state.ticket.targetSuccessRate ?? state.ticket.minSuccessRate ?? state.rate);
-                            const headerLine = isRemix
-                              ? `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Selection Mode: Remix Max Success | Avg Leg: ${state.ticket.averageLegSuccessPct}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`
-                              : isAutoSurest
-                                ? `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Selection Mode: Auto-Surest | Avg Leg: ${state.ticket.averageLegSuccessPct}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`
-                                : isPerLeg
-                                  ? `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Per-Leg Min: ${targetRate}%+ | Lowest Leg: ${state.ticket.minLegSuccessPct}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`
-                                  : `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Target Ticket: ${targetRate}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`;
+                            const headerLine = isAutoSurest
+                              ? `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Selection Mode: Auto-Surest | Avg Leg: ${state.ticket.averageLegSuccessPct}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`
+                              : isPerLeg
+                                ? `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Per-Leg Min: ${targetRate}%+ | Lowest Leg: ${state.ticket.minLegSuccessPct}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`
+                                : `Ticket ${state.ticket.ticketId} [${modeBadgeLabel}] (${state.ticket.actualCombinedOdds}x | Target Ticket: ${targetRate}% | Combined Est: ${state.ticket.estimatedTicketSuccessPct}%)`;
                             const lines = [
                               headerLine,
                               ...(state.ticket.legs || []).map(
@@ -2440,8 +1928,8 @@ export default function TicketGeneratorSection({
                               ...state.ticket,
                               ticketMode: mode,
                               modeLabel: modeBadgeLabel,
-                              ...(isMaxSuccess
-                                ? { selectionMode: isRemix ? 'Remix (Max Success Rate)' : 'Auto-Surest' }
+                              ...(isAutoSurest
+                                ? { selectionMode: 'Auto-Surest' }
                                 : {
                                     targetSuccessRate:
                                       state.ticket.targetSuccessRate ?? state.ticket.minSuccessRate ?? state.rate,
@@ -2545,6 +2033,14 @@ export default function TicketGeneratorSection({
               <span>View Live Match Centre</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setBookingDrawerOpen(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold transition"
+          >
+            <Ticket className="w-3.5 h-3.5" />
+            <span>Load / Convert Code</span>
+          </button>
           <span className="px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 font-medium">
             Today: <strong className="text-emerald-400 font-mono">{displayCounts.today}</strong> games
           </span>
@@ -2745,6 +2241,7 @@ export default function TicketGeneratorSection({
               {isBasketball ? 'Pts' : 'Score'}
             </span>
           </button>
+
           <button
             type="button"
             role="tab"
@@ -2758,19 +2255,17 @@ export default function TicketGeneratorSection({
           >
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border bg-fuchsia-500/20 border-fuchsia-500/50 text-fuchsia-300">
-                <Upload className="w-4 h-4" />
+                <Sparkles className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="text-sm font-extrabold truncate">Remix</div>
+                <div className="text-sm font-extrabold truncate">Remix Slip</div>
                 <div className="text-[11px] text-zinc-400 line-clamp-1">
-                  Upload a winning slip image — we&apos;ll extract its odds and rebuild a new slip with max success rate using your selected dates.
+                  Mirror exact winning markets on new 72%+ games.
                 </div>
               </div>
             </div>
             <span className="shrink-0 px-2 py-0.5 rounded-md bg-fuchsia-500/20 border border-fuchsia-500/40 text-[10px] font-mono font-bold text-fuchsia-300">
-              {remixState.ticket?.legs?.length > 0
-                ? `${remixState.ticket.legs.length} ${remixState.ticket.legs.length === 1 ? 'leg' : 'legs'}`
-                : 'Slip'}
+              {remixTicketCache?.legs?.length > 0 ? `${remixTicketCache.legs.length} legs` : 'Mirror'}
             </span>
           </button>
         </div>
@@ -2779,7 +2274,6 @@ export default function TicketGeneratorSection({
       <div className={activeMode === 'combined' ? 'block' : 'hidden'}>{renderModeWorkspace('combined')}</div>
       <div className={activeMode === 'per-leg' ? 'block' : 'hidden'}>{renderModeWorkspace('per-leg')}</div>
       <div className={activeMode === 'auto-surest' ? 'block' : 'hidden'}>{renderModeWorkspace('auto-surest')}</div>
-      <div className={activeMode === 'remix' ? 'block' : 'hidden'}>{renderModeWorkspace('remix')}</div>
       <div className={activeMode === 'correct-score' ? 'block' : 'hidden'}>
         <CorrectScorePanel
           sport={activeSport}
@@ -2788,6 +2282,48 @@ export default function TicketGeneratorSection({
           fetchJsonWithRetry={fetchJsonWithRetry}
         />
       </div>
+      <div className={activeMode === 'remix' ? 'block' : 'hidden'}>
+        <RemixWorkspacePanel
+          sport={activeSport}
+          currentUser={currentUser}
+          onRequireAuth={onRequireAuth}
+          displayCounts={displayCounts}
+          displayWeekDays={displayWeekDays}
+          competitions={
+            isBasketball
+              ? bballCompetitionsByScope.all || bballCompetitionsByScope[activeScope] || []
+              : windowCompetitionsByScope.all || windowCompetitionsByScope[activeScope] || allCompetitions
+          }
+          renderCrest={renderCrest}
+          fetchJsonWithRetry={fetchJsonWithRetry}
+          onOpenBookingDrawer={() => setBookingDrawerOpen(true)}
+          externalPattern={pendingRemixPattern}
+          externalNote={pendingRemixNote}
+          externalLegs={pendingRemixLegs}
+          onExternalPatternConsumed={() => {
+            setPendingRemixPattern(null);
+            setPendingRemixNote(null);
+            setPendingRemixLegs([]);
+          }}
+          initialTicket={remixTicketCache}
+          onTicketUpdated={(t) => {
+            setRemixTicketCache(t);
+            saveActiveGeneratorTicket('remix', t);
+          }}
+        />
+      </div>
+
+      <BookingCodeDrawer
+        open={bookingDrawerOpen}
+        sport={activeSport}
+        onClose={() => setBookingDrawerOpen(false)}
+        onSendToRemix={(pattern, _totalOdds, _legCount, note, decodedLegs) => {
+          setPendingRemixPattern(pattern);
+          setPendingRemixNote(note || null);
+          setPendingRemixLegs(Array.isArray(decodedLegs) ? decodedLegs : []);
+          setActiveMode('remix');
+        }}
+      />
     </div>
   );
 }

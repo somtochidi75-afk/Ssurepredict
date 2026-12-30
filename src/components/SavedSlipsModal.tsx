@@ -208,11 +208,13 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
   };
 
   const handleCopySlip = (t: any) => {
-    const isRemix = t.ticketMode === 'remix' || t.modeLabel === 'Remix (Max Success Rate)';
+    const isRemix =
+      t.ticketMode === 'remix' || t.modeLabel === 'Remix Winning Slip';
     const isAutoSurest =
-      isRemix || t.ticketMode === 'auto-surest' || t.modeLabel === 'Target Odds Only (Auto-Surest)';
+      t.ticketMode === 'auto-surest' || t.modeLabel === 'Target Odds Only (Auto-Surest)';
     const isPerLeg =
       !isAutoSurest &&
+      !isRemix &&
       (t.ticketMode === 'per-leg' ||
         t.ticketMode === 'target-odds' ||
         t.modeLabel === 'Each-Leg Success' ||
@@ -220,7 +222,7 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
     const modeLabel =
       t.modeLabel ||
       (isRemix
-        ? 'Remix (Max Success Rate)'
+        ? 'Remix Winning Slip'
         : isAutoSurest
           ? 'Target Odds Only (Auto-Surest)'
           : isPerLeg
@@ -404,13 +406,14 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
           ) : (
             tickets.map((t) => {
               const id = t.ticketId || t.id;
-              const isRemix = t.ticketMode === 'remix' || t.modeLabel === 'Remix (Max Success Rate)';
+              const isRemix =
+                t.ticketMode === 'remix' || t.modeLabel === 'Remix Winning Slip';
               const isAutoSurest =
-                isRemix ||
                 t.ticketMode === 'auto-surest' ||
                 t.modeLabel === 'Target Odds Only (Auto-Surest)';
               const isPerLeg =
                 !isAutoSurest &&
+                !isRemix &&
                 (t.ticketMode === 'per-leg' ||
                   t.ticketMode === 'target-odds' ||
                   t.modeLabel === 'Each-Leg Success' ||
@@ -418,7 +421,7 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
               const modeLabel =
                 t.modeLabel ||
                 (isRemix
-                  ? 'Remix (Max Success Rate)'
+                  ? 'Remix Winning Slip'
                   : isAutoSurest
                     ? 'Target Odds Only (Auto-Surest)'
                     : isPerLeg
@@ -450,9 +453,7 @@ export default function SavedSlipsModal({ isOpen, onClose, userId }: SavedSlipsM
                       <div className="text-xs font-mono font-bold text-emerald-400 flex flex-wrap items-center gap-2">
                         <span
                           className={`px-2 py-0.5 rounded-md font-sans text-[10px] font-extrabold uppercase tracking-wider border ${
-                            isRemix
-                              ? 'bg-fuchsia-500/15 border-fuchsia-500/40 text-fuchsia-300'
-                              : isAutoSurest
+                            isAutoSurest
                               ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
                               : isPerLeg
                               ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
